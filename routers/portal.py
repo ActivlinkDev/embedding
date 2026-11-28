@@ -97,6 +97,16 @@ def _user_admin_query(client_id: str, exclude_username: str | None = None) -> di
     return query
 
 
+_CHANGED_MEANWHILE = "This user was changed by someone else at the same time. Reload and try again."
+
+
+def _unchanged_since(doc: dict) -> dict:
+    """Match `doc` only if its permissions are still what was read, so a decision made on that
+    read cannot land on a user someone else has changed since. None matches a missing field."""
+    stored = doc.get("permissions")
+    return {"_id": doc["_id"], "permissions": stored if isinstance(stored, list) else None}
+
+
 _LAST_USER_ADMIN = (
     "Refusing to remove the last user who can manage users for this client. "
     "Give another user the 'users' permission first."
@@ -546,7 +556,11 @@ def get_portal_user(username: str, clientId: str = _CLIENT_ID_QUERY, _: None = D
             },
         ),
         404: error("No user matches that username for that client.", "User not found"),
-        409: error("This would leave the client with nobody able to manage users.", _LAST_USER_ADMIN),
+        409: error(
+            "This would leave the client with nobody able to manage users, or the user was "
+            "changed by another request at the same time.",
+            _LAST_USER_ADMIN,
+        ),
         503: error("`MONGO_URI` is not configured on this deployment.", "Database not configured"),
     }),
 )
@@ -576,13 +590,15 @@ def update_portal_user_permissions(
     if losing_admin and users_col.count_documents(_user_admin_query(clientId, exclude_username=username)) == 0:
         raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
 
-    users_col.update_one({"_id": doc["_id"]}, {"$set": {"permissions": permissions}})
+    written = users_col.update_one(_unchanged_since(doc), {"$set": {"permissions": permissions}})
+    if written.matched_count == 0:
+        raise HTTPException(status_code=409, detail=_CHANGED_MEANWHILE)
 
     # Two admins demoting each other at once can each see the other as the survivor. Whichever
     # write lands second finds nobody left and puts its user back.
     if losing_admin and users_col.count_documents(_user_admin_query(clientId)) == 0:
         restore = {"$set": {"permissions": previous}} if isinstance(previous, list) else {"$unset": {"permissions": ""}}
-        users_col.update_one({"_id": doc["_id"]}, restore)
+        users_col.update_one({"_id": doc["_id"], "permissions": permissions}, restore)
         raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
 
     return _entry(users_col.find_one({"_id": doc["_id"]}, _USER_PROJECTION))
@@ -599,7 +615,11 @@ def update_portal_user_permissions(
             "that exists under a different client.",
             "User not found",
         ),
-        409: error("This is the client's last user who can manage users.", _LAST_USER_ADMIN),
+        409: error(
+            "This is the client's last user who can manage users, or the user was changed by "
+            "another request at the same time.",
+            _LAST_USER_ADMIN,
+        ),
         503: error("`MONGO_URI` is not configured on this deployment.", "Database not configured"),
     }),
 )
@@ -643,9 +663,11 @@ def delete_portal_user(
     if was_admin and users_col.count_documents(_user_admin_query(clientId, exclude_username=username)) == 0:
         raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
 
-    result = users_col.delete_one({"_id": doc["_id"]})
+    result = users_col.delete_one(_unchanged_since(doc))
     if result.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="User not found")
+        if users_col.find_one({"_id": doc["_id"]}, {"_id": 1}) is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        raise HTTPException(status_code=409, detail=_CHANGED_MEANWHILE)
 
     # Same race as the permissions update: if a concurrent change left nobody, undo this delete.
     if was_admin and users_col.count_documents(_user_admin_query(clientId)) == 0:

@@ -79,13 +79,17 @@ class FakeCollection:
         self.docs.append(doc)
 
     def update_one(self, query, update):
+        class Result:
+            matched_count = 0
+
         for d in self.docs:
             if _match(d, query):
                 d.update(copy.deepcopy(update.get("$set", {})))
                 for key in update.get("$unset", {}):
                     d.pop(key, None)
-                return
-        return
+                Result.matched_count = 1
+                break
+        return Result()
 
     def delete_one(self, query):
         before = len(self.docs)
@@ -244,12 +248,13 @@ def test_concurrent_demotion_is_undone_when_it_leaves_nobody(db):
     real_update = users.update_one
 
     def update_and_lose_b(query, update):
-        real_update(query, update)
+        result = real_update(query, update)
         if "$set" in update and update["$set"].get("permissions") == ["sku"]:
             # b was demoted by another request between our check and our write.
             for d in users.docs:
                 if d["username"] == "b":
                     d["permissions"] = ["sku"]
+        return result
 
     users.update_one = update_and_lose_b
     with pytest.raises(HTTPException) as exc:
@@ -263,11 +268,12 @@ def test_concurrent_demotion_of_legacy_user_restores_missing_field(db):
     real_update = users.update_one
 
     def update_and_lose_b(query, update):
-        real_update(query, update)
+        result = real_update(query, update)
         if "$set" in update and update["$set"].get("permissions") == ["sku"]:
             for d in users.docs:
                 if d["username"] == "b":
                     d["permissions"] = ["sku"]
+        return result
 
     users.update_one = update_and_lose_b
     with pytest.raises(HTTPException):
@@ -275,7 +281,49 @@ def test_concurrent_demotion_of_legacy_user_restores_missing_field(db):
     assert _perms_of(users, "a") == "legacy"
 
 
+def _promote_a_and_demote_b(users):
+    """Another request grants A `users`, then a third demotes B because A now qualifies."""
+    for d in users.docs:
+        if d["username"] == "a":
+            d["permissions"] = ["sku", "users"]
+        if d["username"] == "b":
+            d["permissions"] = ["sku"]
+
+
+def test_stale_read_cannot_overwrite_a_concurrent_promotion(db):
+    users = db(_user("a", ["sku"]), _user("b", ALL))
+    real_update = users.update_one
+    raced = []
+
+    def race_then_update(query, update):
+        if not raced:
+            raced.append(True)
+            _promote_a_and_demote_b(users)
+        return real_update(query, update)
+
+    users.update_one = race_then_update
+    with pytest.raises(HTTPException) as exc:
+        pt.update_portal_user_permissions("a", pt.UpdatePermissionsRequest(permissions=[]), clientId=CLIENT)
+    assert exc.value.status_code == 409
+    assert _perms_of(users, "a") == ["sku", "users"]
+
+
 # --- delete --------------------------------------------------------------------------
+
+def test_stale_read_cannot_delete_a_concurrently_promoted_user(db):
+    users = db(_user("a", ["sku"]), _user("b", ALL))
+    real_delete = users.delete_one
+
+    def race_then_delete(query):
+        _promote_a_and_demote_b(users)
+        return real_delete(query)
+
+    users.delete_one = race_then_delete
+    with pytest.raises(HTTPException) as exc:
+        pt.delete_portal_user("a", clientId=CLIENT)
+    assert exc.value.status_code == 409
+    assert _perms_of(users, "a") == ["sku", "users"]
+
 
 def test_delete_last_users_holder_is_refused(db):
     users = db(_user("admin", ALL), _user("sam", ["sku"]))
