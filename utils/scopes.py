@@ -59,10 +59,15 @@ ROLES: dict[str, list[str]] = {
 # this list and is treated as holding all of them, which is what every user could do before.
 PORTAL_PERMISSIONS: dict[str, str] = {
     "sku": "Create, search and edit SKUs.",
-    "sku:delete": "Permanently delete SKUs.",
+    "sku:delete": "Permanently delete SKUs. Requires `sku`.",
     "users": "Create, edit and delete portal users for their client.",
     "styles": "Change their client's branding styles.",
 }
+
+
+# A permission that is useless without another: every route that finds or opens a SKU needs
+# `sku`, so `sku:delete` alone would grant a delete button nobody can reach.
+PORTAL_PERMISSION_REQUIRES: dict[str, str] = {"sku:delete": "sku"}
 
 
 def unknown_scopes(scopes: list[str]) -> list[str]:

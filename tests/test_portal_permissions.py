@@ -178,7 +178,24 @@ def test_create_rejects_unknown_permission_before_writing(db):
     assert users.docs == []
 
 
+def test_sku_delete_without_sku_is_refused_on_create(db):
+    users = db()
+    body = pt.CreateUserRequest(username="sam", password="pw", clientId=CLIENT, permissions=["sku:delete"])
+    with pytest.raises(HTTPException) as exc:
+        pt.create_portal_user(body)
+    assert exc.value.status_code == 422 and "requires 'sku'" in exc.value.detail
+    assert users.docs == []
+
+
 # --- update permissions ----------------------------------------------------------------
+
+def test_patch_cannot_leave_sku_delete_without_sku(db):
+    users = db(_user("admin", ALL), _user("sam", ["sku", "sku:delete"]))
+    with pytest.raises(HTTPException) as exc:
+        pt.update_portal_user_permissions("sam", pt.UpdatePermissionsRequest(permissions=["sku:delete"]), clientId=CLIENT)
+    assert exc.value.status_code == 422
+    assert _perms_of(users, "sam") == ["sku", "sku:delete"]
+
 
 def test_patch_replaces_permissions(db):
     users = db(_user("admin", ALL), _user("sam", ["sku"]))

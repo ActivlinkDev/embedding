@@ -289,7 +289,7 @@ scopes cannot tell them apart. Each `PortalUser` instead carries `permissions`, 
 | Permission | Lets the user |
 | --- | --- |
 | `sku` | Create, search and edit SKUs |
-| `sku:delete` | Permanently delete SKUs |
+| `sku:delete` | Permanently delete SKUs. Requires `sku`, which every route that finds or opens a SKU needs |
 | `users` | Create, edit and delete portal users for their own client |
 | `styles` | Change their client's branding |
 

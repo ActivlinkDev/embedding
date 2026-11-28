@@ -5,7 +5,7 @@ import os, hashlib, hmac, secrets, datetime
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
 from utils.mongo import get_client
-from utils.scopes import PORTAL_PERMISSIONS, unknown_portal_permissions
+from utils.scopes import PORTAL_PERMISSION_REQUIRES, PORTAL_PERMISSIONS, unknown_portal_permissions
 
 router = APIRouter(prefix="/portal", tags=["Portal"])
 
@@ -78,6 +78,10 @@ def _clean_permissions(requested: list[str]) -> list[str]:
     unknown = unknown_portal_permissions(requested)
     if unknown:
         raise HTTPException(status_code=422, detail=f"Unknown permission(s): {', '.join(unknown)}")
+    missing = [f"'{p}' requires '{needs}'" for p, needs in PORTAL_PERMISSION_REQUIRES.items()
+               if p in requested and needs not in requested]
+    if missing:
+        raise HTTPException(status_code=422, detail="; ".join(missing))
     return [p for p in _ALL_PERMISSIONS if p in requested]
 
 
