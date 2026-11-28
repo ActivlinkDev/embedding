@@ -379,9 +379,8 @@ def generate_checkout_session(request: CheckoutSessionRequest):
     `prefill_phone` and `prefill_email` fields in the response tell you what actually reached
     Stripe.
 
-    **This endpoint is not authenticated** and does not consult a quote — it charges whatever
-    amount it is given, so only call it from a trusted server-side context, never straight from a
-    browser. To create a link from a stored quote instead, use `POST /generate_payment_link`.
+    It requires a bearer token but does **not** consult a quote — it charges whatever amount it
+    is given, so only call it from a trusted server-side context, never straight from a browser. To create a link from a stored quote instead, use `POST /generate_payment_link`.
 
     Both a full `checkout_url` and a shortened `checkout_url_short` (via TinyURL) are returned;
     the short form is the one to put in an SMS. If TinyURL fails, `checkout_url_short` is the

@@ -121,7 +121,7 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
     product and option index are attached as metadata, so a completed payment can be reconciled
     from the webhook alone.
 
-    **This endpoint is not authenticated** — call it server-side, not from a browser. The
+    Call it server-side with a bearer token, not from a browser. The
     response is whatever `/generate_checkout_session` returns, including the shortened link.
     """
     # 1. Load quote from DB

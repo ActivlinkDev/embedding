@@ -165,8 +165,8 @@ def get_or_create_customer_endpoint(
     under a tenant that does not exist. `marketingPreferences` without a `clientKey` is ignored,
     since there would be no client to attribute the consent to.
 
-    **This endpoint is not authenticated.** It is called during checkout, including from the
-    Stripe webhook. Only the id is returned, never the customer record.
+    Called during checkout; the Stripe webhook reuses the same lookup in-process rather than
+    over HTTP. Only the id is returned, never the customer record.
     """
     client_key = (clientKey or "").strip()
     if client_key and not clientkey_collection.find_one({"ClientKey": client_key}):
