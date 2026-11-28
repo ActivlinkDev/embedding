@@ -15,6 +15,9 @@ import jwt
 from pymongo.errors import DuplicateKeyError
 
 from utils.mongo import get_client
+# ADMIN_SCOPE is required to manage ServiceClient credentials. WILDCARD_SCOPE is what the legacy
+# static token carries during migration; a stored client may also hold it, so both count as admin.
+from utils.scopes import ADMIN_SCOPE, WILDCARD_SCOPE
 
 _client = get_client()
 _db = _client["Activlink"] if _client is not None else None
@@ -45,11 +48,6 @@ ACCESS_TOKEN_EXPIRES_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRES_MINUTES", "45
 
 # Legacy single shared secret, kept only as a migration fallback in utils/dependencies.py.
 LEGACY_API_TOKEN = os.getenv("API_TOKEN")
-
-# Scope required to manage ServiceClient credentials. WILDCARD_SCOPE is what the legacy static
-# token carries during migration; a stored client may also hold it, so both count as admin.
-ADMIN_SCOPE = "admin:clients"
-WILDCARD_SCOPE = "*"
 
 
 class LastAdminClientError(Exception):

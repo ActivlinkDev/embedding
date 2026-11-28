@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import require_scope
+from utils.scopes import unknown_scopes
 from utils.jwt_auth import (
     ACCESS_TOKEN_EXPIRES_MINUTES,
     # Scope required to manage ServiceClient credentials. The legacy static API_TOKEN holds the
@@ -76,7 +77,7 @@ class TokenResponse(BaseModel):
     scopes: List[str] = Field(
         ...,
         description="Scopes granted to this credential. `clientkey:*` means every tenant.",
-        examples=[["sku:read", "clientkey:*"]],
+        examples=[["sku", "catalog", "clientkey:*"]],
     )
 
 
@@ -92,7 +93,7 @@ class TokenResponse(BaseModel):
                 "access_token": "header.payload.signature-returned-by-auth-token",
                 "token_type": "bearer",
                 "expires_in": 2700,
-                "scopes": ["sku:read", "clientkey:*"],
+                "scopes": ["sku", "catalog", "clientkey:*"],
             },
         ),
         401: error(
@@ -156,10 +157,12 @@ class CreateClientRequest(BaseModel):
         min_length=1,
         description=(
             "**Mandatory, at least one entry.** Scopes granted to this caller, e.g. "
-            "`['sku:read']`. Add `clientkey:*` to reach every tenant; otherwise the caller "
-            "reaches only the `client_key` below. `admin:clients` permits managing credentials."
+            "`['sku', 'catalog']`. Must be names from `utils/scopes.py` (or `*`); anything else "
+            "is rejected with `422`. Add `clientkey:*` to reach every tenant; otherwise the "
+            "caller reaches only the `client_key` below. `admin:clients` permits managing "
+            "credentials."
         ),
-        examples=[["sku:read", "device:write"]],
+        examples=[["sku", "catalog"]],
     )
     client_key: Optional[str] = Field(
         None,
@@ -175,7 +178,7 @@ class CreateClientRequest(BaseModel):
         "json_schema_extra": {
             "example": {
                 "client_id": "AO-manufacturer",
-                "scopes": ["sku:read", "device:write"],
+                "scopes": ["sku", "catalog"],
                 "client_key": "acme_uk_live",
             }
         }
@@ -191,7 +194,7 @@ class CreateClientResponse(BaseModel):
         description="Shown once — only its hash is stored. Save it now.",
         examples=["generated-secret-shown-once-save-it-now"],
     )
-    scopes: List[str] = Field(..., description="Scopes granted, as requested.", examples=[["sku:read", "device:write"]])
+    scopes: List[str] = Field(..., description="Scopes granted, as requested.", examples=[["sku", "catalog"]])
     client_key: Optional[str] = Field(None, description="The tenant this credential is pinned to, or `null`.", examples=["acme_uk_live"])
 
 
@@ -199,7 +202,7 @@ class ServiceClientSummary(BaseModel):
     """A stored credential, without its secret."""
 
     client_id: str = Field(..., description="The credential's identifier.", examples=["AO-manufacturer"])
-    scopes: List[str] = Field([], description="Scopes this credential holds.", examples=[["sku:read", "device:write"]])
+    scopes: List[str] = Field([], description="Scopes this credential holds.", examples=[["sku", "catalog"]])
     client_key: Optional[str] = Field(None, description="The tenant it is pinned to, or `null` for unpinned.", examples=["acme_uk_live"])
     active: bool = Field(
         True,
@@ -256,7 +259,7 @@ def _caller_name(caller: Dict[str, Any]) -> Optional[str]:
             {
                 "client_id": "AO-manufacturer",
                 "client_secret": "generated-secret-shown-once-save-it-now",
-                "scopes": ["sku:read", "device:write"],
+                "scopes": ["sku", "catalog"],
                 "client_key": "acme_uk_live",
             },
         ),
@@ -271,11 +274,17 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
     The secret is generated server-side and returned **exactly once** in this response — only its
     PBKDF2 hash is stored, so it cannot be retrieved later. If it is lost, rotate the client.
 
+    Every scope must be a name from `utils/scopes.py` or `*`; an unknown one (a typo, or a
+    retired name such as `sku:read`) is rejected with `422` rather than stored unenforceable.
+
     Requires the `admin:clients` scope.
     """
     client_id = body.client_id.strip()
     if not client_id:
         raise HTTPException(status_code=422, detail="client_id must not be empty")
+    unknown = unknown_scopes(body.scopes)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown scope(s): {', '.join(unknown)}")
 
     client_secret = generate_client_secret()
     try:
@@ -311,7 +320,7 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
                 "clients": [
                     {
                         "client_id": "AO-manufacturer",
-                        "scopes": ["sku:read", "device:write"],
+                        "scopes": ["sku", "catalog"],
                         "client_key": "acme_uk_live",
                         "active": True,
                         "created_at": "2026-01-14T09:32:11Z",
@@ -385,7 +394,7 @@ def rotate_client_secret(client_id: str, caller: dict = Depends(require_scope(AD
             "The credential was updated.",
             {
                 "client_id": "AO-manufacturer",
-                "scopes": ["sku:read", "device:write"],
+                "scopes": ["sku", "catalog"],
                 "client_key": "acme_uk_live",
                 "active": False,
                 "created_at": "2026-01-14T09:32:11Z",
