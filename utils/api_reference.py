@@ -84,7 +84,7 @@ curl -X POST {PUBLIC_BASE_URL}/auth/token \\
 ```
 
 ```json
-{{ "access_token": "eyJhbGciOi…", "token_type": "bearer", "expires_in": 2700, "scopes": ["sku:read"] }}
+{{ "access_token": "eyJhbGciOi…", "token_type": "bearer", "expires_in": 2700, "scopes": ["sku", "catalog"] }}
 ```
 
 3. Call any endpoint with the token, for example to read your own client record, addressed by

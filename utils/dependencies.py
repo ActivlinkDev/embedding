@@ -9,6 +9,9 @@ from dotenv import load_dotenv
 import jwt
 
 from utils.jwt_auth import decode_jwt, LEGACY_API_TOKEN
+# CLIENT_KEY_WILDCARD_SCOPE grants every tenant. Tenant access is fail-closed, so a caller with no
+# client_key binding needs it to reach any tenant data at all.
+from utils.scopes import CLIENT_KEY_WILDCARD_SCOPE
 
 load_dotenv()
 
@@ -23,11 +26,6 @@ ALLOW_LEGACY_API_TOKEN = os.getenv("ALLOW_LEGACY_API_TOKEN", "true").lower() == 
 # client's data. Set ENFORCE_CLIENT_KEY_SCOPE=false to log mismatches without rejecting them
 # (useful when first pinning existing callers, to catch over-broad credentials before they 403).
 ENFORCE_CLIENT_KEY_SCOPE = os.getenv("ENFORCE_CLIENT_KEY_SCOPE", "true").lower() == "true"
-
-# Scope granting access to every tenant. Tenant access is fail-closed, so a caller with no
-# client_key binding needs this to reach any tenant data at all — issuing a credential without
-# a binding is then a credential that can do nothing, rather than one that can do everything.
-CLIENT_KEY_WILDCARD_SCOPE = "clientkey:*"
 
 security = HTTPBearer()  # 👈 built-in bearer token scheme
 
