@@ -52,7 +52,7 @@ export JWT_SIGNING_SECRET="…"   # any non-empty value; the CLI only writes the
 
 python scripts/issue_service_client.py \
   --client-id frontend \
-  --scopes "*" \
+  --role frontend \
   --created-by "paul"
 ```
 
@@ -62,7 +62,7 @@ It generates a random secret, stores only its hash, and prints the raw secret **
 ServiceClient created. Save this secret now — it cannot be retrieved again:
   client_id:     frontend
   client_secret: 8Kx…redacted…9tQ
-  scopes:        *
+  scopes:        sku device contract contract:jobs quote basket payment portal customer qr catalog enrich registration email ops clientkey:*
 ```
 
 Store the pair in the caller's secret store (Railway/Vercel env vars) as e.g.
@@ -72,7 +72,8 @@ credential — there is no recovery path.
 Options:
 
 - `--client-id` — unique; a second run with the same id fails with `ServiceClient 'x' already exists`.
-- `--scopes` — space-separated list. See §7 before choosing.
+- `--role` — a preset from `utils/scopes.py`: `admin`, `frontend` or `sku-editor`. See §7.
+- `--scopes` — instead of `--role`, a space-separated list. Names not in `utils/scopes.py` are rejected.
 - `--client-key` — optional `ClientKey.ClientKey` this caller is scoped to; copied into the JWT's `client_key` claim.
 - `--created-by` — free text, for audit.
 
@@ -90,7 +91,7 @@ salt = secrets.token_hex(16)
 h = hashlib.pbkdf2_hmac("sha256", client_secret.encode(), salt.encode(), 260_000)
 print("client_secret (save this):", client_secret)
 print(json.dumps({
-    "client_id": "frontend",
+    "client_id": "ops-admin",
     "secret_hash": f"{salt}${h.hex()}",
     "client_key": None,
     "scopes": ["*"],
@@ -223,13 +224,80 @@ not been audited for this. The dependency still blocks any request that names an
 
 ### Scopes
 
-`require_scope()` exists but no route uses it yet: every protected route depends on `verify_token`,
-which only requires a valid token. The `scopes` list is recorded and carried in the JWT, but is not
-enforced per route.
+Scope names are defined in `utils/scopes.py` — that file is the source of truth, and both
+`POST /auth/clients` and the CLI reject any name not in it (`422 Unknown scope(s): …`), so a typo
+fails when the credential is issued rather than lying dormant. There is one scope per domain; a
+holder may read and write everything in it.
 
-Practical consequence: pick meaningful scopes now (`sku:read`, `device:write`, `internal:*`) so
-enforcement can be turned on later without re-issuing credentials. `"*"` matches everything once
-`require_scope` starts being applied — use it only for trusted first-party callers.
+| Scope | Covers |
+| --- | --- |
+| `sku` | SKU catalogue: search, create, update, delete (`routers/sku/*`) |
+| `device` | Device registration, assignment and lookup |
+| `contract` | Contract and order search, fetch, cancel, resend |
+| `contract:jobs` | Cross-tenant maintenance sweeps (`/contracts/jobs/*`) |
+| `quote` | Quote fetch, create and pricing |
+| `basket` | Basket read, add, remove |
+| `payment` | Stripe Checkout sessions, Stripe price sync |
+| `portal` | Portal login and user management, client branding |
+| `customer` | Customer lookup, create, authenticate, pair; OTP |
+| `qr` | QR code generate, pair, fetch, list |
+| `catalog` | Read-only reference data: Strapi proxy, categories, locales, client lookup, text match |
+| `enrich` | Icecat, Go-UPC, DataforSEO, EPREL, AI vision/text extraction |
+| `registration` | Registration lists, receipt upload and download |
+| `email` | Receipt-ingest mailbox |
+| `ops` | Arbitrary SMS send, call-recording QA |
+| `admin:clients` | Manage ServiceClient credentials — **enforced** |
+| `clientkey:*` | Act on every tenant — **enforced** (see above) |
+| `*` | Everything, including `admin:clients` |
+
+`contract:jobs` and `payment` are kept apart from `contract` and `basket` on purpose: a single
+`jobs/*` call touches every tenant, and creating Checkout sessions moves money.
+
+> **Only `admin:clients` and `clientkey:*` are enforced today.** Every other route checks only that
+> the token is valid, so a credential issued with `sku catalog` can still call any endpoint. Issue
+> narrow credentials now so that per-route enforcement (`require_scope()` in
+> `utils/dependencies.py`) can be switched on later without re-issuing them — but do not rely on
+> a narrow scope list as an access boundary until then.
+
+#### Roles
+
+Issue credentials by role (`--role`) rather than by hand-typed list:
+
+| Role | Scopes | For |
+| --- | --- | --- |
+| `admin` | `*` | Platform operators only — keep it with a person or the CLI, never in a deployed service. |
+| `frontend` | every scope except `admin:clients` | The Next.js frontend. It never calls `/auth/clients`, so withholding that scope costs nothing and means a leaked frontend secret cannot mint new credentials that outlive its rotation. |
+| `sku-editor` | `sku catalog` | An integration maintaining one tenant's catalogue. Issue with `--client-key`. |
+
+```bash
+python scripts/issue_service_client.py --client-id acme-catalog --role sku-editor \
+  --client-key acme_uk_live --created-by "paul"
+```
+
+Moving an existing `*` frontend credential onto the `frontend` role: there is no endpoint that
+edits scopes, so issue a new credential (`--client-id frontend-2026-11 --role frontend`), point
+the frontend's `ACTIVLINK_CLIENT_ID` / `ACTIVLINK_CLIENT_SECRET` at it, then revoke the old one
+(§8). Make sure another active `admin` credential exists first — the last `admin:clients` holder
+cannot be deactivated.
+
+### Human portal users are not ServiceClients
+
+People who log into the admin portal all reach this API through the frontend's credential, so
+scopes cannot tell them apart. Each `PortalUser` instead carries `permissions`, also defined in
+`utils/scopes.py`:
+
+| Permission | Lets the user |
+| --- | --- |
+| `sku` | Create, search and edit SKUs |
+| `sku:delete` | Permanently delete SKUs |
+| `users` | Create, edit and delete portal users for their own client |
+| `styles` | Change their client's branding |
+
+The frontend's `/api/portal/*` routes enforce these, re-reading the user on every request
+(`GET /portal/users/{username}`), so a deleted user or a narrowed permission takes effect
+immediately rather than when the session cookie expires. A user can only grant permissions they
+hold. A user stored before permissions existed has no `permissions` field and keeps all four. The
+API refuses (`409`) to delete or demote a client's last user holding `users`.
 
 ## 8. Rotate or revoke
 
@@ -253,7 +321,8 @@ expire (at most `ACCESS_TOKEN_EXPIRES_MINUTES`). To kill outstanding tokens righ
 | `500` from `/auth/token` with `JWT_SIGNING_SECRET not configured` | Credentials verified but no signing secret on the service. | Set `JWT_SIGNING_SECRET` and redeploy. |
 | `401 Invalid or missing token` on other routes | Expired token; token signed with a different `JWT_SIGNING_SECRET`; `iss` does not match `JWT_ISSUER`; or the header is not `Authorization: Bearer <token>`. | Re-request a token; confirm both env vars match across environments. |
 | `403 Caller is scoped to ClientKey x` | A pinned caller asked for another client's data. | Use the right ClientKey, or issue a credential with `client_key: null` if the caller legitimately spans clients (§7). |
-| `403 Missing required scope: x` | The caller's `scopes` lack that scope. | Issue a credential with the right scopes (§7). |
+| `403 Missing required scope: x` | The caller's `scopes` lack that scope. Only `/auth/clients` (`admin:clients`) returns this today. | Issue a credential with the right scopes (§7). |
+| `422 Unknown scope(s): x` from `POST /auth/clients` or the CLI | `x` is not in `utils/scopes.py` — a typo, or a pre-taxonomy name such as `sku:read`. | Use a name from the §7 table, or `--role`. |
 | `ServiceClient 'x' already exists` | `client_id` collides with the unique index. | Pick a different id, or deactivate/delete the old document first. |
 | `[jwt_auth] Could not create ServiceClient index: …` in logs | The Mongo user cannot create indexes. | Create the unique index manually (§4). |
 | Legacy `[AUTH-DEPRECATED]` warnings in logs | A caller is still using the shared `API_TOKEN`. | Migrate it (§10). |
