@@ -96,8 +96,8 @@ async def stripe_webhook(
     """
     # Log incoming request details
     payload = await request.body()
-    print(f"[Stripe Webhook] Received payload: {payload}", file=sys.stderr)
-    print(f"[Stripe Webhook] Received stripe-signature: {stripe_signature}", file=sys.stderr)
+    # Never log the body: it carries the customer's name, email, phone and address.
+    print(f"[Stripe Webhook] Received {len(payload)} bytes", file=sys.stderr)
 
     # Try to parse and verify the webhook event
     try:
@@ -106,7 +106,7 @@ async def stripe_webhook(
             sig_header=stripe_signature,
             secret=STRIPE_WEBHOOK_SECRET
         )
-        print(f"[Stripe Webhook] Event parsed successfully: {event.type}", file=sys.stderr)
+        print(f"[Stripe Webhook] Verified event {event.id} ({event.type})", file=sys.stderr)
     except ValueError as e:
         print(f"[Stripe Webhook] Invalid payload: {e}", file=sys.stderr)
         raise HTTPException(status_code=400, detail="Invalid payload")

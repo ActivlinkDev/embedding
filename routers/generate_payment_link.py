@@ -10,6 +10,7 @@ import logging
 import requests
 
 from utils.dependencies import verify_token
+from utils.logsafe import mask_email, mask_phone
 from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 
 logger = logging.getLogger("uvicorn.error")
@@ -316,7 +317,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
             customer = stripe.Customer.modify(customer.id, **updates)
         logger.info(
             "checkout prefill: reusing customer %s (phone=%s, email=%s)",
-            customer.id, getattr(customer, "phone", None), getattr(customer, "email", None),
+            customer.id, mask_phone(getattr(customer, "phone", None)), mask_email(getattr(customer, "email", None)),
         )
         return customer.id
     create_params = {"phone": phone}
@@ -325,7 +326,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
     created = stripe.Customer.create(**create_params)
     logger.info(
         "checkout prefill: created customer %s (phone=%s, email=%s)",
-        created.id, getattr(created, "phone", None), getattr(created, "email", None),
+        created.id, mask_phone(getattr(created, "phone", None)), mask_email(getattr(created, "email", None)),
     )
     return created.id
 
@@ -452,12 +453,12 @@ def generate_checkout_session(request: CheckoutSessionRequest):
                 # fall back to plain email pre-fill below.
                 logger.warning(
                     "checkout prefill: customer resolution failed for phone=%s email=%s: %s",
-                    customer_phone, request.customer_email, ce,
+                    mask_phone(customer_phone), mask_email(request.customer_email), ce,
                 )
         else:
             logger.info(
                 "checkout prefill: no phone received (email=%s, ref=%s)",
-                request.customer_email, request.internal_reference,
+                mask_email(request.customer_email), request.internal_reference,
             )
         # Stripe rejects sessions with both `customer` and `customer_email`
         if "customer" not in session_params and request.customer_email:
