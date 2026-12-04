@@ -6,3 +6,4 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - F3: Cancelling a contract now cancels or reduces its Stripe subscription and issues a real refund of the contract's share; a partial-refund webhook no longer cancels an arbitrary sibling contract.
 - Live-payment guard: checkout refuses a live Stripe key with 503 unless ALLOW_LIVE_PAYMENTS=true.
 - F4: DataforSEO postbacks must carry DSEO_WEBHOOK_SECRET (401 otherwise, fail closed when unset); the secret is redacted from stored payloads and API responses.
+- F5: OTP codes now come from secrets, are stored hashed in MongoDB with expiry and atomic attempt counting, and SMS sends are limited to served countries and capped per number and platform-wide per hour.
