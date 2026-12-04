@@ -531,23 +531,35 @@ def handle_invoice_paid(invoice: dict, stripe_event_id: str | None = None) -> li
 
 
 def handle_charge_refunded(charge: dict, stripe_event_id: str | None = None) -> dict | None:
-    """On `charge.refunded`: void a pending contract, or cancel an active one."""
+    """On `charge.refunded`: record it, and end cover only when the whole charge is refunded.
+
+    One-off orders put several device contracts on one payment intent. A partial refund is
+    one contract's share, issued (and that contract already cancelled) by the cancel endpoint,
+    so it must not cancel whichever contract happens to be found first. A full refund means
+    nothing was paid for any of them, so all of them end.
+    """
     pi = charge.get("payment_intent")
     if not pi:
         return None
-    doc = contracts_collection.find_one({"stripe_payment_intent_id": pi})
-    if not doc:
+    docs = list(contracts_collection.find({"stripe_payment_intent_id": pi}))
+    if not docs:
         return None
     amount = charge.get("amount_refunded")
-    amount = (amount / 100) if amount is not None else None
-    _record_payment(doc, charge.get("id"), "INITIAL",
-                    amount=amount, currency=(charge.get("currency") or "gbp").upper(),
-                    status="REFUNDED", stripe_event_id=stripe_event_id)
-    if doc["status"] == "PENDING_ACTIVATION":
-        void(doc, "refunded before activation")
-    elif doc["status"] == "ACTIVE":
-        cancel(doc, "refunded", refunded=True)
-    return contracts_collection.find_one({"_id": doc["_id"]})
+    currency = (charge.get("currency") or "gbp").upper()
+    fully_refunded = bool(charge.get("refunded")) or (
+        amount is not None and charge.get("amount") is not None and amount >= charge["amount"])
+    for doc in docs:
+        _record_payment(doc, charge.get("id"), "INITIAL",
+                        amount=(amount / 100) if amount is not None else None, currency=currency,
+                        status="REFUNDED" if fully_refunded else "PARTIALLY_REFUNDED",
+                        stripe_event_id=stripe_event_id)
+        if not fully_refunded:
+            continue
+        if doc["status"] == "PENDING_ACTIVATION":
+            void(doc, "refunded before activation")
+        elif doc["status"] == "ACTIVE":
+            cancel(doc, "refunded", refunded=True)
+    return contracts_collection.find_one({"_id": docs[0]["_id"]})
 
 
 def handle_subscription_deleted(subscription: dict) -> dict | None:

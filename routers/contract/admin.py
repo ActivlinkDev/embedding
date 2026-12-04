@@ -14,6 +14,7 @@ from utils.dependencies import caller_client_key, verify_token
 from utils.tenant import client_id_for_key, device_ids_owned_by
 
 from routers.contract import contract_service as svc
+from routers.contract import stripe_billing as billing
 
 router = APIRouter(tags=["Contracts"], dependencies=[Depends(verify_token)])
 
@@ -205,17 +206,30 @@ def cancel_contract(
     - Anything else (`EXPIRED`, already `CANCELLED`, `VOID`) → `409`; there is nothing to end.
 
     `reason` is mandatory and goes into the contract's audit trail, so keep it meaningful.
-    Note that `refund: true` **records** a refund — it does not issue one through Stripe.
+    **Billing follows.** Monthly cover stops being charged: the subscription is cancelled when
+    this was its last live contract, otherwise its monthly amount is reduced by this contract's
+    share. `refund: true` issues a real Stripe refund of the contract's price (one month, for
+    monthly cover). Stripe is called first; if it fails the contract is left unchanged and
+    `502` is returned, so our records never say "cancelled" while Stripe is still billing.
 
     This is not reversible: a cancelled contract cannot be reactivated.
     """
     doc = _get_or_404(contract_id, scope)
+    if doc["status"] not in ("PENDING_ACTIVATION", "ACTIVE"):
+        raise HTTPException(status_code=409, detail=f"Cannot cancel a {doc['status']} contract")
+    do_refund = refund and doc["status"] == "ACTIVE"
+    try:
+        billing_outcome = billing.stop_billing(doc, svc.contracts_collection)
+        if do_refund:
+            billing_outcome["refund"] = billing.refund(doc)
+    except billing.BillingError as exc:
+        raise HTTPException(status_code=502, detail=f"Stripe did not accept the change: {exc}")
+
     if doc["status"] == "PENDING_ACTIVATION":
         svc.void(doc, reason)
-    elif doc["status"] == "ACTIVE":
-        svc.cancel(doc, reason, refunded=refund)
     else:
-        raise HTTPException(status_code=409, detail=f"Cannot cancel a {doc['status']} contract")
+        svc.cancel(doc, reason, refunded=do_refund)
+    svc.add_event(doc["_id"], "BILLING_UPDATED", billing_outcome)
     return _serialize(svc.contracts_collection.find_one({"_id": doc["_id"]}))
 
 
