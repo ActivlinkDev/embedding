@@ -18,6 +18,24 @@ router = APIRouter(tags=["Payments"])
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 TINYURL_API_KEY = os.getenv("TINYURL_API_KEY")
+
+# Until an insurer or authorised partner carries the risk, no real money may be taken. A live
+# Stripe key on its own is not enough: checkout also needs ALLOW_LIVE_PAYMENTS=true, so a key
+# pasted into the wrong environment cannot start charging customers.
+_LIVE_KEY_PREFIXES = ("sk_live_", "rk_live_")
+
+
+def assert_payments_allowed() -> None:
+    """Refuse to create a payment with a live Stripe key unless live payments are switched on."""
+    key = stripe.api_key or ""
+    live = key.startswith(_LIVE_KEY_PREFIXES)
+    allowed = os.getenv("ALLOW_LIVE_PAYMENTS", "false").strip().lower() == "true"
+    if live and not allowed:
+        logger.error("checkout refused: live Stripe key configured but ALLOW_LIVE_PAYMENTS is not true")
+        raise HTTPException(
+            status_code=503,
+            detail="Live payments are not enabled on this environment.",
+        )
 TINYURL_API_URL = "https://api.tinyurl.com/create"
 
 class ModeEnum(str, Enum):
@@ -385,7 +403,10 @@ def generate_checkout_session(request: CheckoutSessionRequest):
     Both a full `checkout_url` and a shortened `checkout_url_short` (via TinyURL) are returned;
     the short form is the one to put in an SMS. If TinyURL fails, `checkout_url_short` is the
     full Stripe URL instead, so a shortener outage never blocks checkout.
+
+    With a live Stripe key, checkout is refused with `503` unless `ALLOW_LIVE_PAYMENTS=true`.
     """
+    assert_payments_allowed()
     try:
         session_params = {
             "line_items": build_line_items(request),
