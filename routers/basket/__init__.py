@@ -21,6 +21,23 @@ basket_collection = db["Basket_Quotes"]
 devices_collection = db["Devices"]
 service_requests_collection = db["ServiceRequests"]
 
+# A basket is `draft` until checkout, `checkout` while a Stripe session is open for it, and
+# `paid` once Stripe confirms one. A paid basket is closed: what was charged has already been
+# turned into contracts, so adding or removing lines afterwards would change nothing that was
+# paid for, and must not be allowed to look as though it did.
+PAID = "paid"
+NOT_PAID_FILTER = {"status": {"$ne": PAID}}
+
+
+def _refuse_if_paid(bid) -> None:
+    """409 when the basket exists and is already paid; otherwise return quietly."""
+    doc = basket_collection.find_one({"_id": bid}, {"status": 1})
+    if doc and doc.get("status") == PAID:
+        raise HTTPException(
+            status_code=409,
+            detail="This basket has already been paid for and can no longer be changed. Start a new basket.",
+        )
+
 
 def quoted_postcode(quote: Dict[str, Any], option: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """The postcode the chosen price was adjusted for, or None if it was not regionally priced.
@@ -491,7 +508,7 @@ def add_to_basket(payload: AddToBasketRequest, _: None = Depends(verify_token)):
             raise HTTPException(status_code=400, detail="Invalid basket_id; must be a valid ObjectId string")
 
         update: Dict[str, Any]
-        criteria: Dict[str, Any] = {"_id": bid}
+        criteria: Dict[str, Any] = {"_id": bid, **NOT_PAID_FILTER}
         new_mode: Optional[str] = None
         if payload.add_to_basket is False:
             update = {"$push": {"skipped_items": skipped_item}}
@@ -514,6 +531,7 @@ def add_to_basket(payload: AddToBasketRequest, _: None = Depends(verify_token)):
             existing = basket_collection.find_one({"_id": bid}, {"Basket.mode": 1, "Basket.currency": 1})
             if not existing:
                 raise HTTPException(status_code=404, detail="Basket not found for provided basket_id")
+            _refuse_if_paid(bid)
             # Raises the 409 naming both kinds of cover when the guard is what refused.
             if payload.add_to_basket is not False:
                 basket_currency([*(existing.get("Basket") or []), basket_item])
@@ -730,8 +748,9 @@ def delete_basket_item(
             pull_criteria["quote_id"] = quote_id
 
     # Pull items matching the criteria (ideally 1)
-    update_result = basket_collection.update_one({"_id": bid}, {"$pull": {"Basket": pull_criteria}})
+    update_result = basket_collection.update_one({"_id": bid, **NOT_PAID_FILTER}, {"$pull": {"Basket": pull_criteria}})
     if update_result.matched_count == 0:
+        _refuse_if_paid(bid)
         raise HTTPException(status_code=404, detail="Basket not found")
 
     # Fetch updated document to return
@@ -793,8 +812,9 @@ def delete_skipped_item(
         if model:
             pull_criteria["model"] = model
 
-    update_result = basket_collection.update_one({"_id": bid}, {"$pull": {"skipped_items": pull_criteria}})
+    update_result = basket_collection.update_one({"_id": bid, **NOT_PAID_FILTER}, {"$pull": {"skipped_items": pull_criteria}})
     if update_result.matched_count == 0:
+        _refuse_if_paid(bid)
         raise HTTPException(status_code=404, detail="Basket not found")
 
     doc = basket_collection.find_one({"_id": bid})

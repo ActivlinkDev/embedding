@@ -186,6 +186,32 @@ def _refresh_order(order_id) -> None:
     orders_collection.update_one({"_id": order_id}, {"$set": update})
 
 
+def _paid_items(basket: dict, session_id: str | None) -> list[dict]:
+    """The basket lines this checkout session actually charged for.
+
+    Checkout stores a snapshot per session (`checkout_sessions.<id>.items`). The live basket
+    can change after checkout starts, so it is only used for sessions created before
+    snapshots existed. Also marks the basket paid, which closes it to further edits.
+    """
+    snapshots = basket.get("checkout_sessions") or {}
+    snapshot = snapshots.get(session_id) if session_id else None
+    if snapshot is not None:
+        items = snapshot.get("items") or []
+    else:
+        if snapshots:
+            print(f"[Contract] session {session_id} has no checkout snapshot on basket "
+                  f"{basket.get('_id')}; issuing from the live basket", file=sys.stderr)
+        items = basket.get("Basket", []) or []
+    try:
+        basket_collection.update_one(
+            {"_id": basket["_id"]},
+            {"$set": {"status": "paid", "paid_session_id": session_id, "paid_at": _now()}},
+        )
+    except Exception as exc:  # noqa: BLE001 — issuing the contracts matters more
+        print(f"[Contract] could not mark basket {basket.get('_id')} paid: {exc}", file=sys.stderr)
+    return items
+
+
 def create_contract(session: dict, customer_id: str) -> list[dict]:
     """Issue a parent order + one child contract per basket item for a completed
     Stripe checkout session.
@@ -215,7 +241,7 @@ def create_contract(session: dict, customer_id: str) -> list[dict]:
         except (InvalidId, TypeError):
             basket = None
     if basket:
-        items = basket.get("Basket", []) or []
+        items = _paid_items(basket, session_id)
     if not items:
         items = [{}]  # degenerate: one contract from session-level data only
 
