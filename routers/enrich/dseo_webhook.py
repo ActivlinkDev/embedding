@@ -9,6 +9,8 @@ import traceback
 import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, Request
+
+from utils.dseo_auth import is_authentic, redact
 from fastapi.responses import JSONResponse
 from bson import ObjectId
 from dotenv import load_dotenv
@@ -671,9 +673,15 @@ async def dseo_webhook(request: Request, background_tasks: BackgroundTasks):
     `market.merchant` with the cheapest seller it found, recording `priceMin`, `priceMean` and
     `priceSampleSize` alongside them.
 
-    There is **no bearer token** on this endpoint; the `id` query parameter is the task
-    correlation, not a credential.
+    There is **no bearer token** on this endpoint. Instead the postback URL registered with each
+    task carries a shared secret (`key`, from `DSEO_WEBHOOK_SECRET`); a call without the right
+    one is refused with `401` and nothing is stored. The `id` query parameter is only the task
+    correlation.
     """
+    if not is_authentic(request.query_params.get("key")):
+        print("[DSEO Webhook] Refused a postback without a valid key", file=sys.stderr)
+        return JSONResponse(content={"detail": "Unauthorized"}, status_code=401)
+
     task_id = request.query_params.get("id")
 
     body = await _parse_body(request)
@@ -685,7 +693,8 @@ async def dseo_webhook(request: Request, background_tasks: BackgroundTasks):
     record = {
         "task_id": task_id,
         "received_at": _utc_now_iso(),
-        "payload": _slim_payload(body) if isinstance(body, dict) else body,
+        # Postbacks echo the task's postback_url, secret included: never store it.
+        "payload": redact(_slim_payload(body) if isinstance(body, dict) else body),
     }
     try:
         inserted = dseo_results_collection.insert_one(record)
