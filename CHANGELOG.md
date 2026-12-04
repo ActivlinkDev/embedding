@@ -8,3 +8,4 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - F4: DataforSEO postbacks must carry DSEO_WEBHOOK_SECRET (401 otherwise, fail closed when unset); the secret is redacted from stored payloads and API responses.
 - F5: OTP codes now come from secrets, are stored hashed in MongoDB with expiry and atomic attempt counting, and SMS sends are limited to served countries and capped per number and platform-wide per hour.
 - F6: The Stripe webhook no longer logs the raw payload or signature, and checkout pre-fill logs mask phone numbers and emails.
+- F9/F10: Stripe webhook steps that fail now return 500 so Stripe retries, are recorded in Webhook_Failures and alerted ([ALERT] log, optional email to OPS_ALERT_EMAIL); stored sessions and transaction_log entries are idempotent per event.
