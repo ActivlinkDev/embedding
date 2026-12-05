@@ -11,3 +11,4 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - F9/F10: Stripe webhook steps that fail now return 500 so Stripe retries, are recorded in Webhook_Failures and alerted ([ALERT] log, optional email to OPS_ALERT_EMAIL); stored sessions and transaction_log entries are idempotent per event.
 - F20: Quotes record where their pricing inputs came from; quotes priced from caller-supplied device price and age (POST /rate_request) can no longer be added to a basket or turned into a payment link.
 - F22: Every non-public router now enforces its scope (ENFORCE_SCOPES=false logs instead); raw /generate_checkout_session needs payment:raw (always enforced); contract jobs need contract:jobs; new sales-agent role for partner/agent credentials.
+- F11: OTP and verified-customer cookies are signed only with OTP_COOKIE_SECRET; the shared API token is no longer accepted as a fallback.

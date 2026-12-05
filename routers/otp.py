@@ -19,9 +19,11 @@ OTP_TTL_SECONDS = 5 * 60          # 5 minutes
 RESEND_COOLDOWN_SECONDS = 30      # reuse within 30s
 MAX_ATTEMPTS = 5
 COOKIE_NAME = "otp_fallback"
-COOKIE_SECRET = os.getenv("OTP_COOKIE_SECRET") or os.getenv("LOOKUP_API_KEY")
+# Its own secret: never the shared API token, which would let one leaked value both call
+# the API and forge verified-customer cookies.
+COOKIE_SECRET = os.getenv("OTP_COOKIE_SECRET")
 if not COOKIE_SECRET or COOKIE_SECRET == "changeme-secret":
-    raise RuntimeError("OTP_COOKIE_SECRET or LOOKUP_API_KEY must be set to a strong secret")
+    raise RuntimeError("OTP_COOKIE_SECRET must be set to a strong secret")
 
 # Verified customer cookie config
 VERIFIED_COOKIE_NAME = os.getenv("VERIFIED_COOKIE_NAME", "verified_customer")
