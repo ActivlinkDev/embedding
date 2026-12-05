@@ -10,7 +10,7 @@ from bson.errors import InvalidId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from utils.api_docs import error, json_response, secured
-from utils.dependencies import caller_client_key, verify_token
+from utils.dependencies import caller_client_key, require_scope, verify_token
 from utils.tenant import client_id_for_key, device_ids_owned_by
 
 from routers.contract import contract_service as svc
@@ -497,7 +497,10 @@ def _deny_if_pinned(scope: str | None) -> None:
         ),
     }),
 )
-def run_expiry_check(scope: str | None = Depends(caller_client_key)):
+def run_expiry_check(
+    _jobs: dict = Depends(require_scope("contract:jobs")),
+    scope: str | None = Depends(caller_client_key),
+):
     """
     **Scheduled maintenance job.** Move every `ACTIVE` contract past its `end_date` to `EXPIRED`,
     and update the status of the orders that own them.
@@ -528,6 +531,7 @@ def run_expiry_check(scope: str | None = Depends(caller_client_key)):
     }),
 )
 def run_renewal_notify(
+    _jobs: dict = Depends(require_scope("contract:jobs")),
     notice_days: int = Query(
         30,
         description="How many days ahead of `end_date` to notify. Defaults to 30.",

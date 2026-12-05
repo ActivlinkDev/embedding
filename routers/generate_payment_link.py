@@ -9,7 +9,8 @@ import os
 import logging
 import requests
 
-from utils.dependencies import verify_token
+from utils.dependencies import require_scope, verify_token
+from utils.scopes import RAW_PAYMENT_SCOPE
 from utils.logsafe import mask_email, mask_phone
 from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 
@@ -355,7 +356,9 @@ def shorten_with_tinyurl(long_url: str) -> str:
 
 @router.post(
     "/generate_checkout_session",
-    dependencies=[Depends(verify_token)],
+    # Charges any amount with no quote behind it: operators only, enforced even when
+    # ENFORCE_SCOPES=false. Customer journeys go through /basket/payment/create instead.
+    dependencies=[Depends(require_scope(RAW_PAYMENT_SCOPE, always_enforce=True))],
     summary="Create a Stripe Checkout session and a short payment link",
     response_description="The checkout URL, a shortened link, the session id, and pre-fill diagnostics.",
     responses={

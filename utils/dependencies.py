@@ -234,18 +234,34 @@ def caller_client_key(request: Request, _: None = Depends(verify_token)) -> Opti
     return pinned
 
 
-def require_scope(scope: str):
+# Per-domain scopes (utils/scopes.SCOPES) are enforced on every router (see main.ROUTER_SCOPES).
+# Set ENFORCE_SCOPES=false to log a missing scope instead of refusing it, e.g. while checking
+# that every existing credential was issued with what it uses.
+ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() == "true"
+
+
+def require_scope(scope: str, *, always_enforce: bool = False):
     """Dependency factory: on top of verify_token, require the caller to hold `scope`
-    (or the wildcard "*", used by the legacy static token during migration)."""
+    (or the wildcard "*", used by the legacy static token during migration).
+
+    `always_enforce` ignores ENFORCE_SCOPES, for scopes that guard credential management or
+    raw money movement and must never fall back to logging only.
+    """
 
     def _check(request: Request, _: None = Depends(verify_token)) -> dict:
         caller = getattr(request.state, "caller", {}) or {}
         scopes = caller.get("scopes", [])
         if scope not in scopes and "*" not in scopes:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Missing required scope: {scope}",
+            logger.warning(
+                "[AUTH-SCOPE] ServiceClient '%s' lacks scope '%s' for %s%s",
+                caller.get("client_id"), scope, request.url.path,
+                "" if (ENFORCE_SCOPES or always_enforce) else " — not enforced (ENFORCE_SCOPES=false)",
             )
+            if ENFORCE_SCOPES or always_enforce:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Missing required scope: {scope}",
+                )
         return caller
 
     return _check
