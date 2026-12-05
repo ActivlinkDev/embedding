@@ -125,6 +125,8 @@ ROUTER_SCOPES = {
     "create_customer": "customer", "pair_customer": "customer",
     "pair_customer_devices": "customer", "get_customer_by_id": "customer",
     "authenticate_customer": "customer", "mark_verified": "customer", "otp": "customer",
+    # Its two routes also demand admin:clients themselves, always enforced.
+    "data_rights": "ops",
     "generate_qr_collection": "qr", "generate_device_qr": "qr", "pair_qr_to_device": "qr",
     "get_qr": "qr", "list_qr_collection": "qr",
     "portal": "portal",
@@ -220,6 +222,7 @@ ROUTERS = {
     "get_customer_by_id": "routers.customer.get_by_id",
     "authenticate_customer": "routers.customer.authenticate_customer",
     "mark_verified": "routers.customer.mark_verified",
+    "data_rights": "routers.customer.data_rights",
     "generate_payment_links_from_quote": "routers.generate_payment_links_from_quote",
     "locale_infos": "routers.locale_infos",
     "locales": "routers.locales",
