@@ -620,12 +620,37 @@ def price_and_group(requests: List[RateRequest], log_errors: bool = True):
     return grouped, price_bracket
 
 
-def store_quote(grouped, device_id=None, client_key=None, extra=None):
+# Where a quote's rating inputs (device price, age, category) came from. Only quotes priced
+# from data the platform holds can be bought: `caller` means whoever called `/rate_request`
+# chose the price and age, and understating either lowers the premium.
+PRICED_FROM_CALLER = "caller"        # POST /rate_request: inputs as sent
+PRICED_FROM_DEVICE = "device"        # POST /embedded_quote: the registered device's record
+PRICED_FROM_CATALOGUE = "catalogue"  # POST /widget_quote: catalogue SKU + merchant's server
+PURCHASABLE_SOURCES = {PRICED_FROM_DEVICE, PRICED_FROM_CATALOGUE}
+
+
+def assert_quote_purchasable(quote: dict) -> None:
+    """409 unless the quote was priced from server-held data.
+
+    Quotes stored before `pricedFrom` existed carry no marker and are allowed: every writer now
+    sets it, and none of those older quotes was ever sold for real money.
+    """
+    source = quote.get("pricedFrom")
+    if source is not None and source not in PURCHASABLE_SOURCES:
+        raise HTTPException(
+            status_code=409,
+            detail=("This quote was priced from caller-supplied device details and cannot be "
+                    "bought. Quote the registered device with POST /embedded_quote instead."),
+        )
+
+
+def store_quote(grouped, device_id=None, client_key=None, extra=None, *, priced_from: str):
     """Persist a grouped quote into the Quotes collection and return its id."""
     quote_doc = {
         "deviceId": device_id,
         "clientKey": client_key,
         "responses": grouped,
+        "pricedFrom": priced_from,
         "created_at": datetime.utcnow()
     }
     if extra:
@@ -747,7 +772,8 @@ def rate_request(
     # check the repair address whichever endpoint priced it.
     regional_postcode = next(iter(regional), None)
     extra = {"postcode": regional_postcode, "regionalPricing": True} if regional else None
-    created_quote_id = store_quote(grouped, device_id=payload.deviceId, client_key=payload.clientKey, extra=extra)
+    created_quote_id = store_quote(grouped, device_id=payload.deviceId, client_key=payload.clientKey,
+                                   extra=extra, priced_from=PRICED_FROM_CALLER)
 
     return {
         "quote_id": created_quote_id,

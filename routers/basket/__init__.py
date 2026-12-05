@@ -9,6 +9,7 @@ from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
 from .currency import basket_currency, normalize_currency, currency_guard_filter
 from .ratebasket import rate_basket, RateBasketRequest
+from routers.rate_request import assert_quote_purchasable
 from utils.mongo import require_client
 
 router = APIRouter(tags=["Basket"])
@@ -443,6 +444,7 @@ def add_to_basket(payload: AddToBasketRequest, _: None = Depends(verify_token)):
             raise HTTPException(status_code=400, detail="optionref is required when add_to_basket=true")
         if not quote:
             raise HTTPException(status_code=400, detail="quote_id is required when add_to_basket=true")
+        assert_quote_purchasable(quote)
         product = next((r for r in responses if r.get("product_id") == payload.product_id), None)
         if not product:
             raise HTTPException(status_code=404, detail="Product not found in quote responses")

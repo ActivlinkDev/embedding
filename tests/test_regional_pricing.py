@@ -231,8 +231,9 @@ def quote_route(monkeypatch):
         stored["requests"] = requests
         return [{"product_id": "REPAIR", "options": []}], None
 
-    def store(grouped, device_id=None, client_key=None, extra=None):
+    def store(grouped, device_id=None, client_key=None, extra=None, *, priced_from):
         stored["extra"] = extra
+        stored["priced_from"] = priced_from
         return "QUOTE"
 
     monkeypatch.setattr(eq, "assign_product_for_device", assign)
@@ -263,6 +264,7 @@ def test_a_regional_quote_is_priced_and_stored_with_its_postcode(quote_route):
     assert stored["requests"][0].regional_pricing is True
     assert stored["requests"][0].postcode == "HS1 2XQ"
     assert stored["extra"] == {"postcode": "HS1 2XQ", "regionalPricing": True}
+    assert stored["priced_from"] == "device"
 
 
 # ---- the widget cache ----

@@ -208,7 +208,8 @@ async def embedded_quote(payload: EmbeddedQuoteRequest, _: None = Depends(verify
     try:
         grouped, _bracket = price_and_group(requests)
         extra = {"postcode": postcode, "regionalPricing": True} if regional else None
-        quote_id = store_quote(grouped, device_id=device_id, client_key=client_key, extra=extra)
+        quote_id = store_quote(grouped, device_id=device_id, client_key=client_key, extra=extra,
+                               priced_from="device")
     except HTTPException:
         raise
     except Exception as e:
