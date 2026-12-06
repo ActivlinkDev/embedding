@@ -181,7 +181,10 @@ def _basket_checkout(monkeypatch, lines, final_total=1497):
     baskets.find_one.return_value = {"_id": ObjectId(), "Basket": lines, "final_total": final_total}
     monkeypatch.setattr(payment, "basket_collection", baskets)
     sent = {}
-    monkeypatch.setattr(payment, "generate_checkout_session", lambda req: sent.setdefault("req", req))
+    def fake_checkout(req):
+        sent["req"] = req
+        return {"session_id": "cs_test_initial", "checkout_url": "https://checkout.example"}
+    monkeypatch.setattr(payment, "generate_checkout_session", fake_checkout)
     payment.create_basket_payment_session(payment.BasketPaymentRequest(basket_id=str(ObjectId())), None)
     return sent["req"]
 

@@ -3,9 +3,8 @@
 Two separate vocabularies live here, because two separate kinds of caller exist:
 
 - SCOPES belong to a ServiceClient credential (a piece of software: the frontend, a partner
-  integration, a cron job) and travel in its JWT. Only `admin:clients` and `clientkey:*` are
-  enforced today; the rest are recorded on every token so credentials can be issued with
-  meaningful scopes before per-route enforcement is switched on.
+  integration, a cron job) and travel in its JWT. Every scope is enforced: main.ROUTER_SCOPES
+  names the scope each router needs (ENFORCE_SCOPES=false logs instead of refusing).
 - PORTAL_PERMISSIONS belong to a human PortalUser logging into the admin portal. Every portal
   user reaches this API through the frontend's own credential, so the backend cannot tell them
   apart; the frontend's /api/portal/* routes enforce these.
@@ -15,13 +14,15 @@ Kept free of imports so any module can depend on it without side effects.
 
 WILDCARD_SCOPE = "*"
 ADMIN_SCOPE = "admin:clients"
+RAW_PAYMENT_SCOPE = "payment:raw"
 CLIENT_KEY_WILDCARD_SCOPE = "clientkey:*"
 
 # One scope per domain: a holder may read and write everything in that domain.
 SCOPES: dict[str, str] = {
     "sku": "Search, create, update and delete SKU catalogue data (routers/sku/*).",
     "device": "Register, assign and look up devices (device_register, embedded_register_device, "
-              "assign_device_collection, assign_product_by_device_id, product_assignment, devices/*).",
+              "assign_device_collection, assign_product_by_device_id, product_assignment, devices/*, "
+              "service_requests/* repair bookings).",
     "contract": "Search, fetch, cancel and resend contracts and orders (contract/admin.py, except jobs/*).",
     "contract:jobs": "Cross-tenant maintenance sweeps: /contracts/jobs/expiry-check and renewal-notify. "
                      "Separate from `contract` because one call touches every tenant.",
@@ -33,12 +34,14 @@ SCOPES: dict[str, str] = {
     "customer": "Customer lookup, create, authenticate and pair; OTP send and verify (customer/*, otp).",
     "qr": "Generate, pair, fetch and list QR codes (qr/*).",
     "catalog": "Read-only reference data: Strapi proxy, categories, locales, client lookup, "
-               "text matching (cms/*, categories, locales, locale_infos, client_lookup, match).",
+               "text matching, fault catalogue (cms/*, categories, client_lookup, match, faults/catalogue).",
     "enrich": "External product-data lookups and AI extraction: Icecat, Go-UPC, DataforSEO, EPREL, "
-              "vision (enrich/*, eprel_scrape, eprel_import, vision, ai_extract_and_match).",
+              "vision, fault generation (enrich/*, eprel_scrape, eprel_import, vision, generate_faults).",
     "registration": "List registrations, upload and stream receipts (registration_overview).",
     "email": "Parse and poll the receipt-ingest mailbox (email_ingest).",
     "ops": "Send an arbitrary SMS, transcribe and score call recordings (sms, qa).",
+    RAW_PAYMENT_SCOPE: "POST /generate_checkout_session: charge any amount, with no quote behind it. "
+                       "Operators only; never issued to software that faces customers or agents.",
     ADMIN_SCOPE: "Create, list, rotate and revoke ServiceClient credentials (auth.py). Enforced.",
     CLIENT_KEY_WILDCARD_SCOPE: "Act on every tenant. Without it an unpinned credential reaches no "
                                "tenant data. Enforced.",
@@ -50,7 +53,11 @@ ROLES: dict[str, list[str]] = {
     "admin": [WILDCARD_SCOPE],
     # Everything except credential management, so a leaked frontend secret cannot mint
     # new credentials that outlive its own rotation.
-    "frontend": [s for s in SCOPES if s != ADMIN_SCOPE],
+    "frontend": [s for s in SCOPES if s not in (ADMIN_SCOPE, RAW_PAYMENT_SCOPE)],
+    # A partner or AI agent selling cover for one tenant (issue with --client-key): find the
+    # product, register it, quote it, build a basket and hand the customer a checkout link.
+    # No SMS, contracts admin, portal or catalogue writes.
+    "sales-agent": ["catalog", "device", "quote", "basket", "payment"],
     # An integration that maintains one tenant's catalogue. Issue with --client-key.
     "sku-editor": ["sku", "catalog"],
 }

@@ -121,41 +121,11 @@ def authenticate_customer(
         if matched:
             # Trigger OTP request flow: reuse OTP module helpers so we don't duplicate logic
             try:
-                # Import internal helpers from otp module
-                from routers.otp import _get_record, _generate_code, _save_code, _send_sms, serialize_cookie, mask_destination, RESEND_COOLDOWN_SECONDS, _now_ms
+                # Same code path, limits and storage as POST /otp/request.
+                from routers.otp import issue_code, mask_destination
 
-                channel = "sms"
                 phone_norm = phone.strip()
-
-                existing = _get_record(phone_norm, channel)
-                now = _now_ms()
-                reused = False
-                if existing and (now - existing["createdAt"]) < RESEND_COOLDOWN_SECONDS * 1000:
-                    code = existing["code"]
-                    reused = True
-                else:
-                    code = _generate_code()
-                    _save_code(phone_norm, channel, code)
-
-                if not reused:
-                    # send SMS (may raise HTTPException which will propagate)
-                    _send_sms(phone_norm, f"Your validation code is: {code}")
-
-                # set cookie fallback similar to OTP.request
-                try:
-                    cookie_val = serialize_cookie(code, phone_norm)
-                    if response is not None:
-                        response.set_cookie(
-                            key="otp_fallback",
-                            value=cookie_val,
-                            httponly=True,
-                            secure=True,
-                            samesite="lax",
-                            max_age=5 * 60,
-                        )
-                except Exception:
-                    # ignore cookie failures
-                    pass
+                reused = issue_code(phone_norm, "sms")["reused"]
 
                 return {"authenticated": True, "otp_sent": True, "destination_masked": mask_destination(phone_norm), "reused": reused}
             except HTTPException:

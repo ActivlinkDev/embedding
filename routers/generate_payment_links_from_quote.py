@@ -8,6 +8,7 @@ import os
 from utils.dependencies import verify_token
 from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 from utils.mongo import require_client
+from routers.rate_request import assert_quote_purchasable
 
 router = APIRouter(tags=["Payments"])
 
@@ -133,6 +134,7 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
 
     if not quote:
         raise HTTPException(status_code=404, detail="Quote not found")
+    assert_quote_purchasable(quote)
 
     # 2. Find the product in responses by product_id
     responses = quote.get("responses", [])

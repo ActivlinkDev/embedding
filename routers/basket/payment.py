@@ -4,6 +4,7 @@ from pydantic import AliasChoices, BaseModel, Field, EmailStr
 from typing import Optional, Dict, Any, List
 from bson import ObjectId
 import os
+from datetime import datetime, timezone
 
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import caller_client_key, verify_token
@@ -260,6 +261,12 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
     if not basket:
         raise HTTPException(status_code=404, detail="Basket not found")
 
+    if basket.get("status") == "paid":
+        raise HTTPException(
+            status_code=409,
+            detail="This basket has already been paid for. Start a new basket to buy more cover.",
+        )
+
     items = basket.get("Basket", []) or []
     if not items:
         raise HTTPException(status_code=400, detail="Basket is empty")
@@ -344,11 +351,50 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         ui_mode=req.ui_mode,
     )
 
-    # 5) Create session via shared helper
+    # 5) Only one open session per basket: two open sessions could both be paid, charging the
+    # customer twice. Expire any earlier one before creating the next (a retried or
+    # double-clicked checkout). Already-completed or expired sessions just fail, harmlessly.
+    for previous_id in (basket.get("checkout_sessions") or {}):
+        _expire_quietly(previous_id)
+
+    # 6) Create session via shared helper
     try:
-        return generate_checkout_session(req_checkout)
+        result = generate_checkout_session(req_checkout)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal error during Stripe session creation: {e}")
+
+    # 7) Record exactly what this session charges for. Contract issuance reads this snapshot,
+    # not the live basket, so lines added after checkout started are never issued as paid.
+    session_id = (result or {}).get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=500, detail="Stripe session created without an id")
+    snapshot = {
+        "items": items,
+        "amount_minor": int(amount_minor),
+        "initial_amount": initial_amount,
+        "currency": currency,
+        "mode": mode_enum.value,
+        "created_at": datetime.now(timezone.utc),
+    }
+    written = basket_collection.update_one(
+        {"_id": basket["_id"], "status": {"$ne": "paid"}},
+        {"$set": {"status": "checkout", f"checkout_sessions.{session_id}": snapshot}},
+    )
+    if written.matched_count == 0:
+        # Paid in the meantime (another tab), or deleted: the new session must not stay payable.
+        _expire_quietly(session_id)
+        raise HTTPException(status_code=409, detail="This basket has already been paid for.")
+    return result
+
+
+def _expire_quietly(session_id: str) -> None:
+    """Expire an open Checkout Session; a session that is not open is left as it is."""
+    try:
+        stripe.checkout.Session.expire(session_id)
+    except stripe.error.StripeError:
+        pass
 
 
 @router.get(

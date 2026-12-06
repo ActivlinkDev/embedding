@@ -523,6 +523,7 @@ def widget_quote(payload: WidgetQuoteRequest, request: Request, _: None = Depend
 
     quote_id = store_quote(
         grouped,
+        priced_from="catalogue",
         device_id=None,
         client_key=payload.clientKey,
         extra={

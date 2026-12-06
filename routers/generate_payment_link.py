@@ -9,7 +9,9 @@ import os
 import logging
 import requests
 
-from utils.dependencies import verify_token
+from utils.dependencies import require_scope, verify_token
+from utils.scopes import RAW_PAYMENT_SCOPE
+from utils.logsafe import mask_email, mask_phone
 from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 
 logger = logging.getLogger("uvicorn.error")
@@ -18,6 +20,24 @@ router = APIRouter(tags=["Payments"])
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 TINYURL_API_KEY = os.getenv("TINYURL_API_KEY")
+
+# Until an insurer or authorised partner carries the risk, no real money may be taken. A live
+# Stripe key on its own is not enough: checkout also needs ALLOW_LIVE_PAYMENTS=true, so a key
+# pasted into the wrong environment cannot start charging customers.
+_LIVE_KEY_PREFIXES = ("sk_live_", "rk_live_")
+
+
+def assert_payments_allowed() -> None:
+    """Refuse to create a payment with a live Stripe key unless live payments are switched on."""
+    key = stripe.api_key or ""
+    live = key.startswith(_LIVE_KEY_PREFIXES)
+    allowed = os.getenv("ALLOW_LIVE_PAYMENTS", "false").strip().lower() == "true"
+    if live and not allowed:
+        logger.error("checkout refused: live Stripe key configured but ALLOW_LIVE_PAYMENTS is not true")
+        raise HTTPException(
+            status_code=503,
+            detail="Live payments are not enabled on this environment.",
+        )
 TINYURL_API_URL = "https://api.tinyurl.com/create"
 
 class ModeEnum(str, Enum):
@@ -298,7 +318,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
             customer = stripe.Customer.modify(customer.id, **updates)
         logger.info(
             "checkout prefill: reusing customer %s (phone=%s, email=%s)",
-            customer.id, getattr(customer, "phone", None), getattr(customer, "email", None),
+            customer.id, mask_phone(getattr(customer, "phone", None)), mask_email(getattr(customer, "email", None)),
         )
         return customer.id
     create_params = {"phone": phone}
@@ -307,7 +327,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
     created = stripe.Customer.create(**create_params)
     logger.info(
         "checkout prefill: created customer %s (phone=%s, email=%s)",
-        created.id, getattr(created, "phone", None), getattr(created, "email", None),
+        created.id, mask_phone(getattr(created, "phone", None)), mask_email(getattr(created, "email", None)),
     )
     return created.id
 
@@ -336,7 +356,9 @@ def shorten_with_tinyurl(long_url: str) -> str:
 
 @router.post(
     "/generate_checkout_session",
-    dependencies=[Depends(verify_token)],
+    # Charges any amount with no quote behind it: operators only, enforced even when
+    # ENFORCE_SCOPES=false. Customer journeys go through /basket/payment/create instead.
+    dependencies=[Depends(require_scope(RAW_PAYMENT_SCOPE, always_enforce=True))],
     summary="Create a Stripe Checkout session and a short payment link",
     response_description="The checkout URL, a shortened link, the session id, and pre-fill diagnostics.",
     responses={
@@ -385,7 +407,10 @@ def generate_checkout_session(request: CheckoutSessionRequest):
     Both a full `checkout_url` and a shortened `checkout_url_short` (via TinyURL) are returned;
     the short form is the one to put in an SMS. If TinyURL fails, `checkout_url_short` is the
     full Stripe URL instead, so a shortener outage never blocks checkout.
+
+    With a live Stripe key, checkout is refused with `503` unless `ALLOW_LIVE_PAYMENTS=true`.
     """
+    assert_payments_allowed()
     try:
         session_params = {
             "line_items": build_line_items(request),
@@ -431,12 +456,12 @@ def generate_checkout_session(request: CheckoutSessionRequest):
                 # fall back to plain email pre-fill below.
                 logger.warning(
                     "checkout prefill: customer resolution failed for phone=%s email=%s: %s",
-                    customer_phone, request.customer_email, ce,
+                    mask_phone(customer_phone), mask_email(request.customer_email), ce,
                 )
         else:
             logger.info(
                 "checkout prefill: no phone received (email=%s, ref=%s)",
-                request.customer_email, request.internal_reference,
+                mask_email(request.customer_email), request.internal_reference,
             )
         # Stripe rejects sessions with both `customer` and `customer_email`
         if "customer" not in session_params and request.customer_email:

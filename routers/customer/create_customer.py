@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -77,6 +78,24 @@ def upsert_marketing_preferences(
             return
 
 # --- Reusable Function ---
+def customer_match_query(telephone: str, email: str) -> Optional[dict]:
+    """The filter that finds an existing customer, or None when nothing identifying was given.
+
+    Blank values never take part: Stripe Checkout often collects no phone, and matching
+    `{"telephone": ""}` returned whichever customer also had none, so a payment's contracts and
+    address went to someone else. The email is matched literally (escaped), case-insensitively:
+    unescaped, `.` matched any character and `+` broke legitimate addresses.
+    """
+    clauses = []
+    tel = (telephone or "").strip()
+    if tel:
+        clauses.append({"telephone": tel})
+    mail = (email or "").strip()
+    if mail:
+        clauses.append({"email": {"$regex": f"^{re.escape(mail)}$", "$options": "i"}})
+    return {"$or": clauses} if clauses else None
+
+
 def get_or_create_customer(
     collection,
     name: str,
@@ -84,17 +103,12 @@ def get_or_create_customer(
     email: str
 ) -> (str, bool):
     """
-    Checks if a customer exists by telephone or email (case-insensitive).
+    Checks if a customer exists by telephone or email (case-insensitive, blanks ignored).
     Returns (customer_id, existing: bool).
-    If not found, creates and returns new id.
+    If not found, or nothing identifying was supplied, creates and returns a new id.
     """
-    query = {
-        "$or": [
-            {"telephone": telephone},
-            {"email": {"$regex": f"^{email}$", "$options": "i"}}
-        ]
-    }
-    existing = collection.find_one(query)
+    query = customer_match_query(telephone, email)
+    existing = collection.find_one(query) if query else None
     if existing:
         return str(existing["_id"]), True
     customer_doc = {"name": name, "telephone": telephone, "email": email}
@@ -183,10 +197,3 @@ def get_or_create_customer_endpoint(
         stored = True
 
     return {"customerId": customer_id, "existing": existing, "marketingPreferencesStored": stored}
-
-# --- You can use the function elsewhere in the file too ---
-def use_customer():
-    cid, exists = get_or_create_customer(
-        customer_collection, "Bob", "5550000", "bob@example.com"
-    )
-    print("CustomerID:", cid, "| Exists:", exists)

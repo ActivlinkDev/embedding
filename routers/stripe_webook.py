@@ -6,6 +6,7 @@ import os
 import sys
 from bson import ObjectId
 from utils.mongo import require_client
+from utils.alerts import raise_alert
 
 router = APIRouter(tags=["Payments"])
 
@@ -90,14 +91,16 @@ async def stripe_webhook(
     that anything was processed.
 
     Contracts are issued **here**, not at checkout: nothing exists until Stripe confirms payment.
-    That makes this the endpoint to check when a paid order has no contract. Downstream failures
-    inside a handled event are logged and swallowed so Stripe is not retried into a loop; only
-    verification and storage failures return an error status.
+    That makes this the endpoint to check when a paid order has no contract. If a step the
+    customer paid for fails (customer record, contract issuance, renewal, refund or
+    cancellation), the event is recorded in `Webhook_Failures`, an `[ALERT]` is logged (and
+    emailed to `OPS_ALERT_EMAIL` when set) and `500` is returned so Stripe retries. Every step is
+    idempotent per event, so a retry finishes the job rather than duplicating it.
     """
     # Log incoming request details
     payload = await request.body()
-    print(f"[Stripe Webhook] Received payload: {payload}", file=sys.stderr)
-    print(f"[Stripe Webhook] Received stripe-signature: {stripe_signature}", file=sys.stderr)
+    # Never log the body: it carries the customer's name, email, phone and address.
+    print(f"[Stripe Webhook] Received {len(payload)} bytes", file=sys.stderr)
 
     # Try to parse and verify the webhook event
     try:
@@ -106,7 +109,7 @@ async def stripe_webhook(
             sig_header=stripe_signature,
             secret=STRIPE_WEBHOOK_SECRET
         )
-        print(f"[Stripe Webhook] Event parsed successfully: {event.type}", file=sys.stderr)
+        print(f"[Stripe Webhook] Verified event {event.id} ({event.type})", file=sys.stderr)
     except ValueError as e:
         print(f"[Stripe Webhook] Invalid payload: {e}", file=sys.stderr)
         raise HTTPException(status_code=400, detail="Invalid payload")
@@ -132,6 +135,10 @@ async def stripe_webhook(
     data_dict = _to_dict(data)
     event_dict = _to_dict(event)
 
+    # Steps that must succeed for the customer to get what they paid for. If any fails the
+    # webhook returns 500 so Stripe retries (every step is idempotent), and the operator is
+    # alerted. Before, these were logged and swallowed and Stripe was told all was well.
+    failures: list[str] = []
     try:
         if event_type == "checkout.session.completed":
             record = {
@@ -141,8 +148,10 @@ async def stripe_webhook(
                 "stripe_event_id": event.id,
                 "raw_event": event_dict,
             }
-            result = stripe_completed_collection.insert_one(record)
-            print(f"[Stripe Webhook] Stored completed session in DB with _id: {result.inserted_id}", file=sys.stderr)
+            # Upsert on the event id: Stripe retries, and a retry must not store the session twice.
+            stripe_completed_collection.update_one(
+                {"stripe_event_id": event.id}, {"$setOnInsert": record}, upsert=True)
+            print(f"[Stripe Webhook] Stored completed session for event {event.id}", file=sys.stderr)
             # If we have customer details in the session, create or find the customer
             cust_details = getattr(data, "customer_details", None)
             if cust_details and get_or_create_customer:
@@ -179,7 +188,7 @@ async def stripe_webhook(
                     try:
                         customer_collection.update_one(
                             {"_id": ObjectId(customer_id)},
-                            {"$push": {"transaction_log": record}}
+                            {"$addToSet": {"transaction_log": record}}
                         )
                     except Exception as e:
                         print(f"[Stripe Webhook] Failed to append Transaction_log on customer: {e}", file=sys.stderr)
@@ -201,6 +210,7 @@ async def stripe_webhook(
                                   file=sys.stderr)
                     except Exception as c_err:
                         print(f"[Stripe Webhook] Failed to issue contract: {c_err}", file=sys.stderr)
+                        failures.append(f"contract issue: {type(c_err).__name__}: {c_err}")
                     # After customer exists/updated, attempt to pair customer to basket if metadata present
                     try:
                         metadata = getattr(data, "metadata", None)
@@ -215,6 +225,7 @@ async def stripe_webhook(
                         print(f"[Stripe Webhook] Error while attempting to pair customer: {e}", file=sys.stderr)
                 except Exception as cust_exc:
                     print(f"[Stripe Webhook] Customer creation error: {cust_exc}", file=sys.stderr)
+                    failures.append(f"customer: {type(cust_exc).__name__}: {cust_exc}")
         elif event_type == "invoice.paid" and contract_svc:
             # Monthly cover: activate on first invoice, renew on each cycle.
             # A subscription can back many device contracts, so this affects all.
@@ -225,6 +236,7 @@ async def stripe_webhook(
                           f"({c.get('status')})", file=sys.stderr)
             except Exception as inv_exc:
                 print(f"[Stripe Webhook] handle_invoice_paid failed: {inv_exc}", file=sys.stderr)
+                failures.append(f"invoice.paid: {type(inv_exc).__name__}: {inv_exc}")
         elif event_type == "charge.refunded" and contract_svc:
             try:
                 c = contract_svc.handle_charge_refunded(data_dict, event.id)
@@ -233,6 +245,7 @@ async def stripe_webhook(
                           f"({c.get('status')})", file=sys.stderr)
             except Exception as ref_exc:
                 print(f"[Stripe Webhook] handle_charge_refunded failed: {ref_exc}", file=sys.stderr)
+                failures.append(f"charge.refunded: {type(ref_exc).__name__}: {ref_exc}")
         elif event_type == "customer.subscription.deleted" and contract_svc:
             try:
                 c = contract_svc.handle_subscription_deleted(data_dict)
@@ -241,11 +254,16 @@ async def stripe_webhook(
                           f"{c.get('reference')} cancelled", file=sys.stderr)
             except Exception as sub_exc:
                 print(f"[Stripe Webhook] handle_subscription_deleted failed: {sub_exc}", file=sys.stderr)
+                failures.append(f"subscription.deleted: {type(sub_exc).__name__}: {sub_exc}")
         else:
             print(f"[Stripe Webhook] Received event type: {event_type} (not stored).", file=sys.stderr)
     except Exception as db_exc:
         print(f"[Stripe Webhook] DB error: {db_exc}", file=sys.stderr)
         raise HTTPException(status_code=500, detail=f"DB error: {db_exc}")
+
+    if failures:
+        await raise_alert("stripe", event.id, event_type, failures)
+        raise HTTPException(status_code=500, detail="Event not fully processed; Stripe will retry")
 
     print(f"[Stripe Webhook] Processing complete, returning success.", file=sys.stderr)
     return {"status": "success"}

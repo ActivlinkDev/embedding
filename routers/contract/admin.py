@@ -10,10 +10,11 @@ from bson.errors import InvalidId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from utils.api_docs import error, json_response, secured
-from utils.dependencies import caller_client_key, verify_token
+from utils.dependencies import caller_client_key, require_scope, verify_token
 from utils.tenant import client_id_for_key, device_ids_owned_by
 
 from routers.contract import contract_service as svc
+from routers.contract import stripe_billing as billing
 
 router = APIRouter(tags=["Contracts"], dependencies=[Depends(verify_token)])
 
@@ -205,17 +206,37 @@ def cancel_contract(
     - Anything else (`EXPIRED`, already `CANCELLED`, `VOID`) → `409`; there is nothing to end.
 
     `reason` is mandatory and goes into the contract's audit trail, so keep it meaningful.
-    Note that `refund: true` **records** a refund — it does not issue one through Stripe.
+    **Billing follows.** Monthly cover stops being charged: the subscription is cancelled when
+    this was its last live contract, otherwise its monthly amount is reduced by this contract's
+    share. `refund: true` issues a real Stripe refund of the contract's price (one month, for
+    monthly cover). Stripe is called first; if it fails the contract is left unchanged and
+    `502` is returned, so our records never say "cancelled" while Stripe is still billing.
 
     This is not reversible: a cancelled contract cannot be reactivated.
     """
     doc = _get_or_404(contract_id, scope)
+    if doc["status"] not in ("PENDING_ACTIVATION", "ACTIVE"):
+        raise HTTPException(status_code=409, detail=f"Cannot cancel a {doc['status']} contract")
+    do_refund = refund and doc["status"] == "ACTIVE"
+    try:
+        # Stop billing once. A retry after a failed refund must not shrink the subscription
+        # a second time, so the outcome is recorded on the contract before the refund.
+        billing_outcome = dict(doc.get("billing_stop") or {})
+        if not billing_outcome:
+            billing_outcome = billing.stop_billing(doc, svc.contracts_collection)
+            svc.contracts_collection.update_one(
+                {"_id": doc["_id"]}, {"$set": {"billing_stop": billing_outcome}})
+            doc["billing_stop"] = billing_outcome
+        if do_refund:
+            billing_outcome["refund"] = billing.refund(doc, svc.contracts_collection)
+    except billing.BillingError as exc:
+        raise HTTPException(status_code=502, detail=f"Stripe did not accept the change: {exc}")
+
     if doc["status"] == "PENDING_ACTIVATION":
         svc.void(doc, reason)
-    elif doc["status"] == "ACTIVE":
-        svc.cancel(doc, reason, refunded=refund)
     else:
-        raise HTTPException(status_code=409, detail=f"Cannot cancel a {doc['status']} contract")
+        svc.cancel(doc, reason, refunded=do_refund)
+    svc.add_event(doc["_id"], "BILLING_UPDATED", billing_outcome)
     return _serialize(svc.contracts_collection.find_one({"_id": doc["_id"]}))
 
 
@@ -483,7 +504,10 @@ def _deny_if_pinned(scope: str | None) -> None:
         ),
     }),
 )
-def run_expiry_check(scope: str | None = Depends(caller_client_key)):
+def run_expiry_check(
+    _jobs: dict = Depends(require_scope("contract:jobs")),
+    scope: str | None = Depends(caller_client_key),
+):
     """
     **Scheduled maintenance job.** Move every `ACTIVE` contract past its `end_date` to `EXPIRED`,
     and update the status of the orders that own them.
@@ -514,6 +538,7 @@ def run_expiry_check(scope: str | None = Depends(caller_client_key)):
     }),
 )
 def run_renewal_notify(
+    _jobs: dict = Depends(require_scope("contract:jobs")),
     notice_days: int = Query(
         30,
         description="How many days ahead of `end_date` to notify. Defaults to 30.",

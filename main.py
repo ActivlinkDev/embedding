@@ -8,9 +8,10 @@ from dotenv import load_dotenv
 # Load configuration before importing routers that read it during initialization.
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from routers.quote import router as quote_router
 from routers.auth import router as auth_router
+from utils.dependencies import require_scope
 
 from utils.api_reference import OPENAPI_TAGS, build_openapi, reference_html
 
@@ -98,7 +99,48 @@ async def healthz():
     """
     return {"status": "ok"}
 
-def _include_router(module_path: str, attr: str = "router") -> None:
+# The scope each router needs (utils/scopes.SCOPES), checked on every one of its routes on top
+# of the bearer token. A router missing from this map gets no scope check, so only the public
+# ones belong outside it: webhooks (Stripe, DataforSEO), the QR scan redirect, locale lookups
+# and the masked asset proxy, which carry no bearer token at all.
+ROUTER_SCOPES = {
+    "match": "catalog", "categories": "catalog", "client_lookup": "catalog",
+    "props_lookup": "catalog", "cms_display_offer": "catalog", "category_offer": "catalog",
+    "strapi_proxy": "catalog", "validate_customer": "catalog", "fault_catalogue": "catalog",
+    "lookup_custom_sku": "sku", "create_custom_sku": "sku", "update_custom_sku": "sku",
+    "get_custom_sku": "sku", "delete_custom_sku": "sku", "quick_search": "sku",
+    "master_search": "sku",
+    "ice_lookup": "enrich", "ice_brand_index": "enrich", "go_upc": "enrich",
+    "dseo_shopping": "enrich", "dseo_product_info": "enrich", "eprel_scrape": "enrich",
+    "eprel_import": "enrich", "vision": "enrich", "generate_faults": "enrich",
+    "embedded_register_device": "device", "device_register": "device", "devices": "device",
+    "assign_product_by_device_id": "device", "assign_device_collection": "device",
+    "product_assignment": "device", "service_requests": "device",
+    "service_request_media": "device", "service_availability": "device",
+    "embedded_quote": "quote", "widget_quote": "quote", "rate_request": "quote",
+    "generate_payment_link": "payment", "generate_payment_links_from_quote": "payment",
+    "basket_payment": "payment", "sync_stripe_prices": "ops",
+    "basket": "basket", "ratebasket": "basket",
+    "contract_admin": "contract",
+    "create_customer": "customer", "pair_customer": "customer",
+    "pair_customer_devices": "customer", "get_customer_by_id": "customer",
+    "authenticate_customer": "customer", "mark_verified": "customer", "otp": "customer",
+    # Its two routes also demand admin:clients themselves, always enforced.
+    "data_rights": "ops",
+    "generate_qr_collection": "qr", "generate_device_qr": "qr", "pair_qr_to_device": "qr",
+    "get_qr": "qr", "list_qr_collection": "qr",
+    "portal": "portal",
+    "registration_overview": "registration",
+    "email_ingest": "email",
+    "sms": "ops", "qa": "ops",
+}
+PUBLIC_ROUTERS = {
+    "stripe_webook", "dseo_webhook", "scan_qr", "masked_asset_proxy",
+    "locales", "locale_infos", "lookup_locale_params",
+}
+
+
+def _include_router(module_path: str, attr: str = "router", scope: str | None = None) -> None:
     """Import a router module safely and include its FastAPI router."""
     try:
         mod = importlib.import_module(module_path)
@@ -111,8 +153,9 @@ def _include_router(module_path: str, attr: str = "router") -> None:
         print(f"[ROUTER-IMPORT] Module '{module_path}' missing '{attr}': {e}")
         return
     try:
-        app.include_router(router)
-        print(f"[ROUTER-IMPORT] Included '{module_path}'")
+        dependencies = [Depends(require_scope(scope))] if scope else []
+        app.include_router(router, dependencies=dependencies)
+        print(f"[ROUTER-IMPORT] Included '{module_path}' (scope: {scope or 'public'})")
     except Exception as e:
         print(f"[ROUTER-IMPORT] FAILED to include router from '{module_path}': {e}")
 
@@ -179,6 +222,7 @@ ROUTERS = {
     "get_customer_by_id": "routers.customer.get_by_id",
     "authenticate_customer": "routers.customer.authenticate_customer",
     "mark_verified": "routers.customer.mark_verified",
+    "data_rights": "routers.customer.data_rights",
     "generate_payment_links_from_quote": "routers.generate_payment_links_from_quote",
     "locale_infos": "routers.locale_infos",
     "locales": "routers.locales",
@@ -221,8 +265,9 @@ for name, module_path in ROUTERS.items():
     if name in skip:
         print(f"[ROUTER-IMPORT] Skipping '{name}' ({module_path}) per SKIP_ROUTERS")
         continue
-    _include_router(module_path)
-app.include_router(quote_router)
+    _include_router(module_path, scope=ROUTER_SCOPES.get(name))
+app.include_router(quote_router, dependencies=[Depends(require_scope("quote"))])
+# /auth/token is how a credential gets a token at all; the admin routes check admin:clients.
 app.include_router(auth_router)
 
 # -------- Background poller (multi-mailbox) --------

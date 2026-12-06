@@ -16,7 +16,8 @@ def test_frontend_role_reaches_every_tenant_but_cannot_manage_credentials():
     assert scopes.ADMIN_SCOPE not in frontend
     assert scopes.WILDCARD_SCOPE not in frontend
     assert scopes.CLIENT_KEY_WILDCARD_SCOPE in frontend
-    assert set(frontend) == set(scopes.SCOPES) - {scopes.ADMIN_SCOPE}
+    # Nor charge an arbitrary amount: payment:raw is for operators only.
+    assert set(frontend) == set(scopes.SCOPES) - {scopes.ADMIN_SCOPE, scopes.RAW_PAYMENT_SCOPE}
 
 
 def test_admin_role_is_the_wildcard():
