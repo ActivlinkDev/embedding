@@ -11,7 +11,7 @@ import jwt
 from utils.jwt_auth import decode_jwt, LEGACY_API_TOKEN
 # CLIENT_KEY_WILDCARD_SCOPE grants every tenant. Tenant access is fail-closed, so a caller with no
 # client_key binding needs it to reach any tenant data at all.
-from utils.scopes import CLIENT_KEY_WILDCARD_SCOPE
+from utils.scopes import ADMIN_SCOPE, CLIENT_KEY_WILDCARD_SCOPE, RAW_PAYMENT_SCOPE
 
 load_dotenv()
 
@@ -240,13 +240,21 @@ def caller_client_key(request: Request, _: None = Depends(verify_token)) -> Opti
 ENFORCE_SCOPES = os.getenv("ENFORCE_SCOPES", "true").lower() == "true"
 
 
+# Never log-only, whatever ENFORCE_SCOPES says.
+ALWAYS_ENFORCED_SCOPES = frozenset({ADMIN_SCOPE, RAW_PAYMENT_SCOPE, CLIENT_KEY_WILDCARD_SCOPE})
+
+
 def require_scope(scope: str, *, always_enforce: bool = False):
     """Dependency factory: on top of verify_token, require the caller to hold `scope`
     (or the wildcard "*", used by the legacy static token during migration).
 
     `always_enforce` ignores ENFORCE_SCOPES, for scopes that guard credential management or
-    raw money movement and must never fall back to logging only.
+    raw money movement and must never fall back to logging only. The scopes in
+    ALWAYS_ENFORCED_SCOPES get that whoever asks for them: they were enforced before the
+    per-domain rollout switch existed, and turning it off must not open credential
+    management to every caller.
     """
+    always_enforce = always_enforce or scope in ALWAYS_ENFORCED_SCOPES
 
     def _check(request: Request, _: None = Depends(verify_token)) -> dict:
         caller = getattr(request.state, "caller", {}) or {}

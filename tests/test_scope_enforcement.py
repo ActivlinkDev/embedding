@@ -81,3 +81,13 @@ def test_log_only_mode_lets_a_missing_scope_through(monkeypatch):
     monkeypatch.setattr("utils.dependencies.ENFORCE_SCOPES", False)
     r = client.get("/qr-collection?collection_id=x", headers=_auth(["catalog"]))
     assert r.status_code != 403 or "scope" not in r.text
+
+
+def test_log_only_mode_still_enforces_credential_management(monkeypatch):
+    """ENFORCE_SCOPES=false is for rolling out per-domain scopes; admin:clients was enforced
+    before it existed and must stay enforced, or any credential could mint a '*' credential."""
+    monkeypatch.setattr("utils.dependencies.ENFORCE_SCOPES", False)
+    r = client.post("/auth/clients", json={"client_id": "x", "scopes": ["*"]}, headers=_auth(ROLES["frontend"], None))
+    assert r.status_code == 403
+    assert r.json()["detail"] == "Missing required scope: admin:clients"
+    assert client.get("/auth/clients", headers=_auth(ROLES["sales-agent"])).status_code == 403
