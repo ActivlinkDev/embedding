@@ -113,7 +113,13 @@ def db():
     db = DB()
     db["Customer"].insert_one({"_id": JANE, "name": "Jane", "email": "Jane+x@example.com",
                                "telephone": "+447700900123", "address": {"line1": "1 High St"},
-                               "marketingPreferences": [{"clientKey": "AO"}]})
+                               "marketingPreferences": [{"clientKey": "AO"}],
+                               "transaction_log": [{"event_type": "checkout.session.completed",
+                                                    "stripe_event_id": "evt_1",
+                                                    "session": {"id": "cs_1", "amount_total": 999,
+                                                                "customer_details": {"email": "Jane+x@example.com",
+                                                                                     "name": "Jane"}},
+                                                    "raw_event": {"data": {"name": "Jane"}}}]})
     db["Customer"].insert_one({"_id": SAM, "name": "Sam", "email": "sam@example.com",
                                "telephone": "", "address": {"line1": "2 Low Rd"}})
     db["Devices"].insert_one({"_id": JANE_DEVICE, "serial": "S1", "registrationPhone": "+447700900123",
@@ -152,6 +158,8 @@ def test_erasure_removes_only_janes_personal_data_and_keeps_contracts(db):
     jane = db["Customer"].find_one({"_id": JANE})
     assert (jane["name"], jane["email"], jane["telephone"]) == (None, None, None)
     assert "address" not in jane and jane["marketingPreferences"] == [] and jane["erasedAt"]
+    assert jane["transaction_log"] == [{"event_type": "checkout.session.completed",
+                                        "stripe_event_id": "evt_1", "id": "cs_1", "amount_total": 999}]
     sam = db["Customer"].find_one({"_id": SAM})
     assert sam["name"] == "Sam" and sam["address"] == {"line1": "2 Low Rd"}
 

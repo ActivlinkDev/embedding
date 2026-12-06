@@ -17,3 +17,4 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - F16: CI runs the backend test suite on every pull request and push to main (Python 3.13, dummy secrets, no external services).
 - F3 follow-up: Retrying a cancellation after a failed refund no longer reduces the subscription twice, and refunds are each contract's share of what was actually charged (bundle discounts included), capped at what is still refundable.
 - F22 follow-up: admin:clients, payment:raw and clientkey:* are enforced even with ENFORCE_SCOPES=false, so the log-only rollout cannot open credential management.
+- F13 follow-up: Erasure also reduces the customer's transaction_log entries (full Stripe session and raw event) to payment references.

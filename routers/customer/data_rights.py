@@ -2,7 +2,8 @@
 
 Erasure removes what identifies a customer and keeps what the business must keep:
 
-* **Removed**: the customer's name, email, phone, address and marketing consent; the phone
+* **Removed**: the customer's name, email, phone, address and marketing consent; the copies of
+  their Stripe checkout in the customer's `transaction_log` (reduced to payment references); the phone
   stored on their devices; contact details on their service requests; the customer block on
   registration records; OTP codes and send records for their phone; the customer details and
   raw event copy in stored Stripe checkout sessions.
@@ -92,6 +93,18 @@ def _plan(db, customer: dict) -> list[tuple[str, Optional[dict], str, dict]]:
     ]
 
 
+def _payment_reference(entry) -> dict:
+    """A transaction_log entry without the customer: the webhook stored the whole Stripe
+    session (customer_details) and raw event there. Keeps what identifies the payment."""
+    if not isinstance(entry, dict):
+        return {}
+    session = entry.get("session") if isinstance(entry.get("session"), dict) else {}
+    kept = {k: entry.get(k) for k in ("event_type", "stripe_event_id", "received_at") if k in entry}
+    kept.update({k: session.get(k) for k in ("id", "payment_intent", "subscription",
+                                             "amount_total", "currency", "mode") if k in session})
+    return kept
+
+
 def erase_customer(db, customer_id: str, *, dry_run: bool, requested_by: str) -> dict:
     if not ObjectId.is_valid(customer_id):
         raise HTTPException(400, "Invalid customer_id")
@@ -116,12 +129,12 @@ def erase_customer(db, customer_id: str, *, dry_run: bool, requested_by: str) ->
         else:
             counts[name] = db[name].update_many(flt, update).modified_count
 
-    if not dry_run and not customer.get("erasedAt"):
-        db["Customer"].update_one(
-            {"_id": customer["_id"]},
-            {"$set": {"name": None, "email": None, "telephone": None,
-                      "marketingPreferences": [], "erasedAt": _now()},
-             "$unset": {"address": ""}})
+    if not dry_run:
+        update = {"transaction_log": [_payment_reference(e) for e in customer.get("transaction_log") or []]}
+        if not customer.get("erasedAt"):
+            update.update({"name": None, "email": None, "telephone": None,
+                           "marketingPreferences": [], "erasedAt": _now()})
+        db["Customer"].update_one({"_id": customer["_id"]}, {"$set": update, "$unset": {"address": ""}})
     counts["Customer"] = 1
 
     contracts = list(db["Contracts"].find({"customer_id": customer_id},
