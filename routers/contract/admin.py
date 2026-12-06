@@ -219,9 +219,16 @@ def cancel_contract(
         raise HTTPException(status_code=409, detail=f"Cannot cancel a {doc['status']} contract")
     do_refund = refund and doc["status"] == "ACTIVE"
     try:
-        billing_outcome = billing.stop_billing(doc, svc.contracts_collection)
+        # Stop billing once. A retry after a failed refund must not shrink the subscription
+        # a second time, so the outcome is recorded on the contract before the refund.
+        billing_outcome = dict(doc.get("billing_stop") or {})
+        if not billing_outcome:
+            billing_outcome = billing.stop_billing(doc, svc.contracts_collection)
+            svc.contracts_collection.update_one(
+                {"_id": doc["_id"]}, {"$set": {"billing_stop": billing_outcome}})
+            doc["billing_stop"] = billing_outcome
         if do_refund:
-            billing_outcome["refund"] = billing.refund(doc)
+            billing_outcome["refund"] = billing.refund(doc, svc.contracts_collection)
     except billing.BillingError as exc:
         raise HTTPException(status_code=502, detail=f"Stripe did not accept the change: {exc}")
 

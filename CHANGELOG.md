@@ -15,3 +15,4 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - F24: A paying customer is no longer attached to another customer's record: blank phone/email never match, and the email is matched literally (it was an unescaped regex).
 - F13: Right to erasure (POST /customers/{id}/erase, dry run by default, admin only, refused while cover is live; contracts kept) and log retention purge (POST /ops/retention/purge-logs, LOG_RETENTION_DAYS default 90).
 - F16: CI runs the backend test suite on every pull request and push to main (Python 3.13, dummy secrets, no external services).
+- F3 follow-up: Retrying a cancellation after a failed refund no longer reduces the subscription twice, and refunds are each contract's share of what was actually charged (bundle discounts included), capped at what is still refundable.

@@ -23,23 +23,43 @@ def _contract(**over):
     return doc
 
 
+def _matches(doc, query):
+    for key, cond in query.items():
+        if key == "$or":
+            if not any(_matches(doc, c) for c in cond):
+                return False
+        elif isinstance(cond, dict) and "$in" in cond:
+            if doc.get(key) not in cond["$in"]:
+                return False
+        elif isinstance(cond, dict) and "$exists" in cond:
+            if (key in doc) != cond["$exists"]:
+                return False
+        elif doc.get(key) != cond:
+            return False
+    return True
+
+
 class Contracts:
     def __init__(self, docs):
         self.docs = {d["_id"]: d for d in docs}
 
     def find(self, query, projection=None):
-        live = query.get("status", {}).get("$in")
-        return [d for d in self.docs.values()
-                if d.get("stripe_subscription_id") == query.get("stripe_subscription_id")
-                and (live is None or d["status"] in live)]
+        return [d for d in self.docs.values() if _matches(d, query)]
 
     def find_one(self, query, projection=None):
         return self.docs.get(query.get("_id"))
 
+    def update_one(self, query, update):
+        doc = self.docs.get(query.get("_id"))
+        if doc is not None:
+            doc.update(update.get("$set", {}))
+
 
 @pytest.fixture
 def stripe_calls(monkeypatch):
-    calls = []
+    class Calls(list):
+        pass
+    calls = Calls()
     monkeypatch.setattr(billing.stripe.Subscription, "cancel", lambda sid: calls.append(("cancel", sid)))
 
     def modify(item_id, **kw):
@@ -55,8 +75,20 @@ def stripe_calls(monkeypatch):
 
     def refund(**kw):
         calls.append(("refund", kw["payment_intent"], kw["amount"], kw["idempotency_key"]))
+        intents.setdefault(kw["payment_intent"], {}).setdefault("refunded", 0)
+        intents[kw["payment_intent"]]["refunded"] += kw["amount"]
         return {"id": "re_1"}
     monkeypatch.setattr(billing.stripe.Refund, "create", refund)
+
+    # What each payment intent took. Defaults to the contract prices used below.
+    intents = {"pi_1": {"received": 7149}, "pi_latest": {"received": 499}}
+
+    def retrieve_intent(pid, expand=None):
+        i = intents[pid]
+        return {"amount_received": i["received"],
+                "latest_charge": {"amount_refunded": i.get("refunded", 0)}}
+    monkeypatch.setattr(billing.stripe.PaymentIntent, "retrieve", retrieve_intent)
+    calls.intents = intents
     return calls
 
 
@@ -83,17 +115,18 @@ def test_one_off_cover_has_no_subscription_to_touch(stripe_calls):
 def test_a_refund_is_for_this_contract_only_and_idempotent(stripe_calls):
     doc = _contract(billing="ONE_OFF", stripe_subscription_id=None,
                     stripe_payment_intent_id="pi_1", price=71.49)
-    billing.refund(doc)
+    billing.refund(doc, Contracts([doc]))
     assert stripe_calls == [("refund", "pi_1", 7149, f"contract-refund-{doc['_id']}")]
 
 
 def test_a_monthly_refund_uses_the_latest_invoice(stripe_calls):
-    billing.refund(_contract())
+    doc = _contract()
+    billing.refund(doc, Contracts([doc]))
     assert stripe_calls[0][:3] == ("refund", "pi_latest", 499)
 
 
-def _cancel_via_endpoint(monkeypatch, doc, *, refund=False, fail=False):
-    contracts = Contracts([doc])
+def _cancel_via_endpoint(monkeypatch, doc, *, refund=False, fail=False, contracts=None):
+    contracts = contracts or Contracts([doc])
     monkeypatch.setattr(admin, "_get_or_404", lambda cid, scope: doc)
     monkeypatch.setattr(svc, "contracts_collection", contracts)
     events, applied = [], []
@@ -138,3 +171,49 @@ def test_a_partial_refund_webhook_cancels_nothing(monkeypatch):
     svc.handle_charge_refunded({"payment_intent": "pi_1", "amount": 14298, "amount_refunded": 14298,
                                 "refunded": True, "id": "ch_1"})
     assert cancelled == [a["_id"], b["_id"]]
+
+
+def test_refunds_split_what_a_discounted_basket_actually_charged(stripe_calls):
+    """Two £4.99 one-off contracts charged £8.98 together: each refund is 449, not 499."""
+    a = _contract(billing="ONE_OFF", stripe_subscription_id=None, stripe_payment_intent_id="pi_1")
+    b = _contract(billing="ONE_OFF", stripe_subscription_id=None, stripe_payment_intent_id="pi_1")
+    contracts = Contracts([a, b])
+    stripe_calls.intents["pi_1"] = {"received": 898}
+    billing.refund(a, contracts)
+    a["status"] = "CANCELLED"
+    billing.refund(b, contracts)
+    assert [c[2] for c in stripe_calls] == [449, 449]
+
+
+def test_a_refund_never_exceeds_what_is_left_on_the_payment(stripe_calls):
+    a = _contract(billing="ONE_OFF", stripe_subscription_id=None, stripe_payment_intent_id="pi_1")
+    stripe_calls.intents["pi_1"] = {"received": 499, "refunded": 300}
+    billing.refund(a, Contracts([a]))
+    assert stripe_calls[-1][2] == 199
+
+
+def test_a_retry_after_a_failed_refund_does_not_reduce_billing_twice(monkeypatch, stripe_calls):
+    """Two contracts on one £8.98 subscription. The refund fails, the cancel is retried."""
+    doc, other = _contract(), _contract()
+    contracts = Contracts([doc, other])
+    real_refund = billing.stripe.Refund.create
+
+    def failing(**kw):
+        raise billing.stripe.error.APIConnectionError("down")
+    monkeypatch.setattr(billing.stripe.Refund, "create", failing)
+    with pytest.raises(HTTPException) as exc:
+        _cancel_via_endpoint(monkeypatch, doc, refund=True, contracts=contracts)
+    assert exc.value.status_code == 502
+    assert doc["billing_stop"]["subscription"] == "reduced"
+
+    monkeypatch.setattr(billing.stripe.Refund, "create", real_refund)
+    _, applied, _ = _cancel_via_endpoint(monkeypatch, doc, refund=True, contracts=contracts)
+    assert [c for c in stripe_calls if c[0] == "modify"] == [("modify", "si_1", 449, "none")]
+    assert applied == [("cancel", True)]
+
+
+def test_a_contract_already_out_of_the_subscription_does_not_count_in_shares(stripe_calls):
+    stopped = _contract(billing_stop={"subscription": "reduced"})
+    doc, other = _contract(), _contract()
+    billing.stop_billing(doc, Contracts([stopped, doc, other]))
+    assert stripe_calls == [("modify", "si_1", 449, "none")]
