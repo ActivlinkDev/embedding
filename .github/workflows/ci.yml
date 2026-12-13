@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # Railway's version is not pinned in this repo (Procfile only); 3.13 is what the suite is run on.
+          python-version: '3.13'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: pytest
+        # Dummy values: the suite uses fakes, never a real database, Stripe or OpenAI.
+        env:
+          STRIPE_WEBHOOK_SECRET: whsec_ci_dummy
+          JWT_SIGNING_SECRET: ci-dummy-signing-secret-0123456789abcdef
+          OTP_COOKIE_SECRET: ci-dummy-otp-cookie-secret-0123456789
+          OPENAI_API_KEY: sk-ci-dummy-offline
+        run: python -m pytest tests -q -p no:cacheprovider

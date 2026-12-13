@@ -1,13 +1,12 @@
-from fastapi import APIRouter, HTTPException, Depends, Response
+from fastapi import APIRouter, HTTPException, Depends, Request, Response
 from pydantic import BaseModel, Field
-from datetime import datetime, timezone
-import logging, os, time, hmac, hashlib, base64, secrets, requests
+from typing import Dict, Tuple
+import os, time, hmac, hashlib, base64, secrets, requests
+from datetime import datetime, timedelta, timezone
+from pymongo import ReturnDocument
+from utils.mongo import require_client
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
-from utils.mongo import require_client
-from pymongo.errors import DuplicateKeyError
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/otp",
@@ -19,15 +18,12 @@ OTP_LENGTH = 6
 OTP_TTL_SECONDS = 5 * 60          # 5 minutes
 RESEND_COOLDOWN_SECONDS = 30      # reuse within 30s
 MAX_ATTEMPTS = 5
-# Per-number send cap, so the endpoint cannot be used to run up SMS costs or flood a handset.
-SEND_WINDOW_SECONDS = 60 * 60
-MAX_SENDS_PER_WINDOW = int(os.getenv("OTP_MAX_SENDS_PER_HOUR", "5"))
-# Name of the retired cookie that used to carry the code to the browser. Still cleared on
-# verify so browsers holding one from before this change drop it; it is never read.
-LEGACY_COOKIE_NAME = "otp_fallback"
-CODE_SECRET = os.getenv("OTP_COOKIE_SECRET") or os.getenv("LOOKUP_API_KEY")
-if not CODE_SECRET or CODE_SECRET == "changeme-secret":
-    raise RuntimeError("OTP_COOKIE_SECRET or LOOKUP_API_KEY must be set to a strong secret")
+COOKIE_NAME = "otp_fallback"
+# Its own secret: never the shared API token, which would let one leaked value both call
+# the API and forge verified-customer cookies.
+COOKIE_SECRET = os.getenv("OTP_COOKIE_SECRET")
+if not COOKIE_SECRET or COOKIE_SECRET == "changeme-secret":
+    raise RuntimeError("OTP_COOKIE_SECRET must be set to a strong secret")
 
 # Verified customer cookie config
 VERIFIED_COOKIE_NAME = os.getenv("VERIFIED_COOKIE_NAME", "verified_customer")
@@ -37,24 +33,36 @@ VOODOO_API_KEY = os.getenv("VOODOO_SMS_API_KEY")
 VOODOO_SMS_URL = "https://api.voodoosms.com/sendsms"
 VOODOO_SMS_FROM = os.getenv("VOODOO_SMS_FROM", "Activlink")
 
-# Challenges live in MongoDB, not process memory, so every replica sees the same state and a
-# restart does not lose outstanding codes. Only an HMAC of the code is stored; the code itself
-# goes to the handset and nowhere else — in particular never back to the requester.
+# Limits on what one number, and the whole platform, can cost in SMS. Each SMS is paid for,
+# so an unthrottled endpoint is an open tap (SMS pumping); these bound the spend.
+MAX_SENDS_PER_PHONE_PER_HOUR = int(os.getenv("OTP_MAX_SENDS_PER_PHONE_PER_HOUR", "5"))
+MAX_SENDS_PER_HOUR = int(os.getenv("OTP_MAX_SENDS_PER_HOUR", "300"))
+# Only the markets Activlink trades in. Premium-rate destinations are where SMS pumping pays.
+ALLOWED_PREFIXES = tuple(
+    p.strip() for p in os.getenv(
+        "OTP_ALLOWED_PREFIXES", "+44,+353,+33,+34,+39,+49,+32,+31"
+    ).split(",") if p.strip()
+)
+
+# Codes live in MongoDB, not process memory, so they survive a restart and work across
+# replicas. Only an HMAC of the code is stored. Expired records go via a TTL index.
 _db = require_client()["Activlink"]
-otp_collection = _db["OtpChallenges"]
-_index_ready = False
+_codes = _db["OtpCodes"]
+_sends = _db["OtpSends"]
+_indexes_ready = False
 
 
 def _ensure_indexes() -> None:
-    """TTL index so expired challenges are purged. Best effort: expiry is enforced in code too."""
-    global _index_ready
-    if _index_ready:
+    global _indexes_ready
+    if _indexes_ready:
         return
+    _indexes_ready = True
     try:
-        otp_collection.create_index("purgeAt", expireAfterSeconds=0)
-        _index_ready = True
-    except Exception as exc:  # pragma: no cover - depends on the live database
-        logger.warning("[OTP] could not ensure TTL index: %s", exc)
+        _codes.create_index("expiresAt", expireAfterSeconds=0)
+        _sends.create_index("expiresAt", expireAfterSeconds=0)
+        _sends.create_index([("phone", 1), ("at", 1)])
+    except Exception as exc:  # noqa: BLE001 — limits still work, just slower
+        print(f"[OTP] index setup skipped: {exc}")
 
 
 def _now_ms() -> int:
@@ -65,121 +73,94 @@ def _generate_code() -> str:
     return "".join(str(secrets.randbelow(10)) for _ in range(OTP_LENGTH))
 
 
-def _challenge_id(phone: str, channel: str) -> str:
+def _hash_code(phone: str, code: str) -> str:
+    return hmac.new(COOKIE_SECRET.encode(), f"{phone}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _key(phone: str, channel: str) -> str:
     return f"{channel}:{phone}"
 
 
-def _hash_code(phone: str, channel: str, code: str) -> str:
-    msg = f"{channel}|{phone}|{code}".encode()
-    return hmac.new(CODE_SECRET.encode(), msg, hashlib.sha256).hexdigest()
-
-
 def _get_record(phone: str, channel: str):
-    """The live (unexpired, unconsumed) challenge for this number, or None."""
-    rec = otp_collection.find_one({"_id": _challenge_id(phone, channel)})
-    if not rec or rec.get("consumed"):
-        return None
-    if _now_ms() - rec.get("createdAt", 0) > OTP_TTL_SECONDS * 1000:
+    _ensure_indexes()
+    rec = _codes.find_one({"_id": _key(phone, channel)})
+    if not rec or _now_ms() - rec["createdAt"] > OTP_TTL_SECONDS * 1000:
         return None
     return rec
 
 
-def issue_code(phone: str, channel: str = "sms") -> bool:
-    """Create (or, inside the resend cooldown, keep) the challenge for `phone` and send the SMS.
-
-    Returns True when the existing challenge was kept and no SMS was sent. Raises 429 once the
-    per-number send cap for the current window is reached.
-    """
+def _save_code(phone: str, channel: str, code: str):
     _ensure_indexes()
-    cid = _challenge_id(phone, channel)
-    now = _now_ms()
-
-    prior = otp_collection.find_one({"_id": cid})
-    if (prior and not prior.get("consumed")
-            and (now - prior.get("createdAt", 0)) < RESEND_COOLDOWN_SECONDS * 1000):
-        return True
-
-    window_start = (prior or {}).get("sendWindowStart") or 0
-    send_count = (prior or {}).get("sendCount") or 0
-    if now - window_start >= SEND_WINDOW_SECONDS * 1000:
-        window_start, send_count = now, 0
-    if send_count >= MAX_SENDS_PER_WINDOW:
-        raise HTTPException(status_code=429, detail="too_many_requests")
-
-    code = _generate_code()
-    nonce = secrets.token_hex(16)
-    new_doc = {
-        "_id": cid,
-        "phone": phone,
-        "channel": channel,
-        "codeHash": _hash_code(phone, channel, code),
-        "nonce": nonce,
-        "createdAt": now,
-        "attempts": 0,
-        "consumed": False,
-        "sendWindowStart": window_start,
-        "sendCount": send_count + 1,
-        # Kept past the code's own TTL so the send-rate window survives until it lapses.
-        "purgeAt": datetime.fromtimestamp((now / 1000) + max(OTP_TTL_SECONDS, SEND_WINDOW_SECONDS), tz=timezone.utc),
-    }
-
-    # Compare-and-swap on the challenge we read: if a concurrent request replaced it first, we
-    # lose and send nothing, so two racing requests cannot both pass the cap or both send.
-    if prior is None:
-        try:
-            otp_collection.insert_one(new_doc)
-        except DuplicateKeyError:
-            return True
-    else:
-        swapped = otp_collection.replace_one({"_id": cid, "nonce": prior.get("nonce")}, new_doc)
-        if swapped.modified_count != 1:
-            return True
-
-    try:
-        _send_sms(phone, f"Your validation code is: {code}")
-    except Exception:
-        # Retire the undelivered challenge so an immediate retry sends a fresh code instead of
-        # landing in the resend cooldown. The send still counts against the window.
-        otp_collection.update_one({"_id": cid, "nonce": nonce}, {"$set": {"consumed": True}})
-        raise
-    return False
+    now_ms = _now_ms()
+    _codes.replace_one(
+        {"_id": _key(phone, channel)},
+        {"_id": _key(phone, channel), "codeHash": _hash_code(phone, code), "createdAt": now_ms,
+         "attempts": 0,
+         "expiresAt": datetime.now(timezone.utc) + timedelta(seconds=OTP_TTL_SECONDS)},
+        upsert=True,
+    )
 
 
 def _verify(phone: str, channel: str, code: str):
-    cid = _challenge_id(phone, channel)
-    rec = otp_collection.find_one({"_id": cid})
-    if not rec or rec.get("consumed"):
+    rec = _get_record(phone, channel)
+    if not rec:
         return {"ok": False, "reason": "not_found"}
-    if _now_ms() - rec.get("createdAt", 0) > OTP_TTL_SECONDS * 1000:
-        return {"ok": False, "reason": "expired"}
-    if rec.get("attempts", 0) >= MAX_ATTEMPTS:
-        return {"ok": False, "reason": "too_many_attempts"}
-
-    nonce = rec.get("nonce")
-    if not hmac.compare_digest(rec.get("codeHash", ""), _hash_code(phone, channel, code)):
-        otp_collection.update_one({"_id": cid, "nonce": nonce}, {"$inc": {"attempts": 1}})
-        return {"ok": False, "reason": "invalid_code"}
-
-    # Consume atomically: of two concurrent submissions of the right code only one matches
-    # `consumed: False`, so a code can never verify twice.
-    result = otp_collection.update_one(
-        {"_id": cid, "nonce": nonce, "consumed": False, "attempts": {"$lt": MAX_ATTEMPTS}},
-        {"$set": {"consumed": True, "consumedAt": _now_ms()}},
+    # Count the attempt atomically before comparing, so parallel guesses cannot all slip in
+    # under the limit.
+    rec = _codes.find_one_and_update(
+        {"_id": rec["_id"], "createdAt": rec["createdAt"], "attempts": {"$lt": MAX_ATTEMPTS}},
+        {"$inc": {"attempts": 1}},
+        return_document=ReturnDocument.AFTER,
     )
-    if result.modified_count != 1:
-        return {"ok": False, "reason": "not_found"}
+    if not rec:
+        return {"ok": False, "reason": "too_many_attempts"}
+    if not hmac.compare_digest(rec["codeHash"], _hash_code(phone, code)):
+        return {"ok": False, "reason": "invalid_code"}
+    _codes.delete_one({"_id": rec["_id"]})
     return {"ok": True}
+
+
+def _check_send_allowed(phone: str) -> None:
+    """Refuse a send to a market we do not serve, or past the per-number or platform cap."""
+    if not phone.startswith(ALLOWED_PREFIXES):
+        raise HTTPException(status_code=422, detail="unsupported_country")
+    _ensure_indexes()
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    if _sends.count_documents({"phone": phone, "at": {"$gte": since}}) >= MAX_SENDS_PER_PHONE_PER_HOUR:
+        raise HTTPException(status_code=429, detail="too_many_requests")
+    if _sends.count_documents({"at": {"$gte": since}}) >= MAX_SENDS_PER_HOUR:
+        print("[OTP] platform hourly SMS cap reached; refusing sends")
+        raise HTTPException(status_code=429, detail="too_many_requests")
+
+
+def _record_send(phone: str) -> None:
+    now = datetime.now(timezone.utc)
+    _sends.insert_one({"phone": phone, "at": now, "expiresAt": now + timedelta(hours=1)})
+
+
+def issue_code(phone: str, channel: str = "sms") -> dict:
+    """Send a code to `phone` (or reuse one sent in the last 30s). Shared by /otp/request
+    and the customer authenticate flow, so both are held to the same limits."""
+    existing = _get_record(phone, channel)
+    if existing and (_now_ms() - existing["createdAt"]) < RESEND_COOLDOWN_SECONDS * 1000:
+        return {"reused": True}
+    _check_send_allowed(phone)
+    code = _generate_code()
+    _save_code(phone, channel, code)
+    _send_sms(phone, f"Your validation code is: {code}")
+    _record_send(phone)
+    return {"reused": False}
 
 def mask_destination(phone: str) -> str:
     if len(phone) <= 6:
         return phone[:2] + "****"
     return phone[:4] + "****" + phone[-2:]
 
+# Signed cookie fallback helpers
 
 def _sign(value: str) -> str:
-    sig = hmac.new(CODE_SECRET.encode(), value.encode(), hashlib.sha256).digest()
+    sig = hmac.new(COOKIE_SECRET.encode(), value.encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(sig).decode().rstrip("=")
-
 
 def _serialize_verified_cookie(customer_id: str, expiry_ts: int) -> str:
     """Return a signed payload for the verified_customer cookie."""
@@ -196,12 +177,10 @@ def _send_sms(number: str, message: str):
     payload = {"to": number, "from": VOODOO_SMS_FROM, "msg": message}
     try:
         r = requests.post(VOODOO_SMS_URL, json=payload, headers=headers, timeout=10)
+        if r.status_code >= 400:
+            raise HTTPException(status_code=r.status_code, detail=f"SMS upstream error: {r.text}")
     except requests.RequestException as e:
-        logger.warning("[OTP] SMS send failed: %s", type(e).__name__)
-        raise HTTPException(status_code=502, detail="SMS send failed")
-    if r.status_code >= 400:
-        logger.warning("[OTP] SMS upstream returned %s", r.status_code)
-        raise HTTPException(status_code=502, detail="SMS upstream error")
+        raise HTTPException(status_code=500, detail=f"SMS send failed: {e}")
 
 # Schemas
 class OtpRequestIn(BaseModel):
@@ -243,12 +222,10 @@ class OtpVerifyIn(BaseModel):
             {"success": True, "destination_masked": "+44 ***** **0123", "reused": False},
         ),
         422: error("`phone` has no leading `+`, or `channel` is not `sms`.", "invalid phone format"),
-        429: error("Too many codes have been sent to this number in the last hour.", "too_many_requests"),
-        500: error("The SMS gateway is not configured.", "SMS API key not configured"),
-        502: error("The SMS gateway could not be reached or rejected the message.", "SMS send failed"),
+        500: error("The SMS gateway is not configured or could not be reached.", "SMS API key not configured"),
     }),
 )
-def request_otp(req: OtpRequestIn, _: None = Depends(verify_token)):
+def request_otp(req: OtpRequestIn, response: Response, _: None = Depends(verify_token)):
     """
     Send a one-time code to a phone number.
 
@@ -257,15 +234,14 @@ def request_otp(req: OtpRequestIn, _: None = Depends(verify_token)):
     response comes back with `reused: true`. After that window a fresh code is generated and the
     previous one stops working.
 
-    Each number may be sent at most `OTP_MAX_SENDS_PER_HOUR` codes (default 5) per hour;
-    beyond that the endpoint returns `429`. The code is only ever delivered by SMS — it is never
-    returned in the response or in a cookie.
+    Only numbers in the markets Activlink serves are accepted (`422 unsupported_country`), and
+    sends are capped per number and platform-wide per hour (`429 too_many_requests`).
 
     `phone` is mandatory and **must be E.164 with a leading `+`**; `channel` defaults to `sms`,
     the only supported value. `destination_masked` is safe to display back to the customer.
 
-    Challenges are stored in MongoDB (hashed), so they survive restarts and are shared between
-    replicas.
+    Codes are stored hashed in MongoDB with a 5-minute expiry, so they survive a restart and
+    work across replicas.
     """
     phone = req.phone.strip()
     channel = req.channel or "sms"
@@ -274,7 +250,7 @@ def request_otp(req: OtpRequestIn, _: None = Depends(verify_token)):
     if not phone.startswith('+'):
         raise HTTPException(status_code=422, detail="invalid phone format")
 
-    reused = issue_code(phone, channel)
+    reused = issue_code(phone, channel)["reused"]
 
     return {"success": True, "destination_masked": mask_destination(phone), "reused": reused}
 
@@ -284,7 +260,7 @@ def request_otp(req: OtpRequestIn, _: None = Depends(verify_token)):
     response_description="Confirmation that the code was accepted.",
     responses=secured({
         200: json_response(
-            "The code was correct and has been consumed.",
+            "The code was correct.",
             {"success": True},
         ),
         400: error(
@@ -295,7 +271,7 @@ def request_otp(req: OtpRequestIn, _: None = Depends(verify_token)):
         422: error("`channel` is not `sms`.", "unsupported channel"),
     }),
 )
-def verify_otp(req: OtpVerifyIn, response: Response, _: None = Depends(verify_token)):
+def verify_otp(req: OtpVerifyIn, request: Request, response: Response, _: None = Depends(verify_token)):
     """
     Check the code a customer entered.
 
@@ -311,8 +287,9 @@ def verify_otp(req: OtpVerifyIn, response: Response, _: None = Depends(verify_to
     | `too_many_attempts` | 5 wrong guesses; request a new code |
     | `invalid_code` | Wrong code, attempt counted |
 
-    A code verifies at most once: consumption is atomic, so concurrent or replayed submissions
-    of the same code fail with `not_found`.
+    If the server-side record is missing but the request carries a valid signed `otp_fallback`
+    cookie matching this phone and code, verification succeeds with `fallback: "cookie"`. That is
+    the normal path after a restart, since codes live in process memory.
 
     Verifying does **not** by itself sign the customer in — follow with
     `POST /customer/mark-verified` to issue the verified-customer cookie.
@@ -324,9 +301,12 @@ def verify_otp(req: OtpVerifyIn, response: Response, _: None = Depends(verify_to
         raise HTTPException(status_code=422, detail="unsupported channel")
 
     result = _verify(phone, channel, code)
+
     if not result["ok"]:
         raise HTTPException(status_code=400, detail=result["reason"])
 
-    # Clear the retired fallback cookie from browsers that still hold one.
-    response.delete_cookie(LEGACY_COOKIE_NAME)
+    # On successful verification we set a signed verified_customer cookie. The customer id is not part of OTP request
+    # flow; this should be set by the caller (authenticate endpoint) which knows the customer_id. Here we just return
+    # success; higher-level callers (authenticate_verified flow) should set the verified cookie with the customer id.
+    response.delete_cookie(COOKIE_NAME)
     return {"success": True}

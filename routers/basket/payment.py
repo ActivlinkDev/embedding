@@ -4,6 +4,7 @@ from pydantic import AliasChoices, BaseModel, Field, EmailStr
 from typing import Optional, Dict, Any, List
 from bson import ObjectId
 import os
+from datetime import datetime, timezone
 
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import caller_client_key, verify_token
@@ -98,6 +99,37 @@ class BasketPaymentRequest(BaseModel):
 
 def _extract_currency(items: list[dict[str, Any]]) -> str:
     return basket_currency(items).lower()
+
+
+def _initial_amount(items: list[dict[str, Any]], mode: str) -> Optional[int]:
+    """The basket's opening payment in minor units, or None when it has none.
+
+    Only subscription lines carry one. Checkout defers every monthly line to month 2
+    when there is an opening payment, so a line without one would get month 1 free:
+    a basket mixing the two is refused rather than charged that way.
+    """
+    if mode != "subscription":
+        return None
+    amounts = []
+    for it in items:
+        value = (it or {}).get("initial_price_pence")
+        if value is None:
+            amounts.append(None)
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise HTTPException(status_code=400, detail="A basket line has an invalid initial_price_pence")
+        amounts.append(int(value))
+    if all(a is None for a in amounts):
+        return None
+    if any(a is None for a in amounts):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The basket mixes monthly plans that open with an initial payment and plans "
+                "that do not. These cannot share one subscription; check them out separately."
+            ),
+        )
+    return sum(amounts)
 
 
 def _extract_locale(items: list[dict[str, Any]]) -> Optional[str]:
@@ -202,6 +234,12 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
     `payment`. The basket id is passed as `internal_reference` and repeated in the metadata
     alongside client and source, so the webhook can reconcile the payment to the basket.
 
+    **Initial payment.** When the basket's monthly lines carry `initial_price_pence`, their sum
+    is charged at checkout as a one-off line covering month 1, and the monthly total is billed
+    from month 2 (the subscription trials until then). Bundle discounts reduce the monthly
+    amount only. A basket mixing monthly lines with and without an initial payment is rejected
+    with `409`.
+
     **One mode per basket.** A session carries a single mode, so a basket mixing one-off
     (`payment`) and recurring (`subscription`) lines is rejected with `409` rather than charged
     under whichever mode happens to win. `POST /basket/add` blocks the mix at source; this is the
@@ -222,6 +260,12 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
     basket = basket_collection.find_one({"_id": bid})
     if not basket:
         raise HTTPException(status_code=404, detail="Basket not found")
+
+    if basket.get("status") == "paid":
+        raise HTTPException(
+            status_code=409,
+            detail="This basket has already been paid for. Start a new basket to buy more cover.",
+        )
 
     items = basket.get("Basket", []) or []
     if not items:
@@ -271,6 +315,8 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         mode_enum = ModeEnum(mode_value)
     except Exception:
         mode_enum = ModeEnum.payment
+    # Charged at checkout and covering month 1; `amount_minor` is billed from month 2.
+    initial_amount = _initial_amount(items, mode_enum.value)
 
     # 4) Build request for Stripe
     best_rule = basket.get("best_rule") or {}
@@ -286,6 +332,7 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         product_description=product_description,
         product_images=product_images,
         unit_amount=int(amount_minor),
+        initial_amount=initial_amount,
         currency=currency,
         quantity=1,
         mode=mode_enum,
@@ -304,11 +351,50 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         ui_mode=req.ui_mode,
     )
 
-    # 5) Create session via shared helper
+    # 5) Only one open session per basket: two open sessions could both be paid, charging the
+    # customer twice. Expire any earlier one before creating the next (a retried or
+    # double-clicked checkout). Already-completed or expired sessions just fail, harmlessly.
+    for previous_id in (basket.get("checkout_sessions") or {}):
+        _expire_quietly(previous_id)
+
+    # 6) Create session via shared helper
     try:
-        return generate_checkout_session(req_checkout)
+        result = generate_checkout_session(req_checkout)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal error during Stripe session creation: {e}")
+
+    # 7) Record exactly what this session charges for. Contract issuance reads this snapshot,
+    # not the live basket, so lines added after checkout started are never issued as paid.
+    session_id = (result or {}).get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=500, detail="Stripe session created without an id")
+    snapshot = {
+        "items": items,
+        "amount_minor": int(amount_minor),
+        "initial_amount": initial_amount,
+        "currency": currency,
+        "mode": mode_enum.value,
+        "created_at": datetime.now(timezone.utc),
+    }
+    written = basket_collection.update_one(
+        {"_id": basket["_id"], "status": {"$ne": "paid"}},
+        {"$set": {"status": "checkout", f"checkout_sessions.{session_id}": snapshot}},
+    )
+    if written.matched_count == 0:
+        # Paid in the meantime (another tab), or deleted: the new session must not stay payable.
+        _expire_quietly(session_id)
+        raise HTTPException(status_code=409, detail="This basket has already been paid for.")
+    return result
+
+
+def _expire_quietly(session_id: str) -> None:
+    """Expire an open Checkout Session; a session that is not open is left as it is."""
+    try:
+        stripe.checkout.Session.expire(session_id)
+    except stripe.error.StripeError:
+        pass
 
 
 @router.get(

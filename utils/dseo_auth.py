@@ -1,34 +1,53 @@
 """Authenticate DataforSEO postbacks.
 
-DataforSEO cannot sign its postbacks, so the URL we hand it carries the proof: when a task is
-submitted we append `sig = HMAC(DSEO_WEBHOOK_SECRET, tag)` to its `postback_url`, where `tag`
-is the MasterSKU id the task is for. A postback is accepted only when every task in it carries
-that same tag and the signature matches. Someone who has not seen a postback URL we issued
-cannot forge one, and a URL captured for one SKU cannot be replayed against another.
+DataforSEO calls `/dseo/webhook` with no credentials of its own, and that webhook writes
+`market.referencePrice`, which prices customers' cover. A shared secret travels in the
+postback URL we register with each task, and the webhook refuses any call without it.
+
+Fail closed: with DSEO_WEBHOOK_SECRET unset, tasks cannot be submitted and every postback is
+refused, rather than accepting price writes from anyone.
 """
-import hashlib
 import hmac
 import os
-from urllib.parse import quote
+from typing import Optional
+
+SECRET_ENV = "DSEO_WEBHOOK_SECRET"
+PARAM = "key"
 
 
 def _secret() -> str:
-    return os.getenv("DSEO_WEBHOOK_SECRET", "")
+    return os.getenv(SECRET_ENV, "")
 
 
-def sign_tag(tag: str) -> str:
+def postback_url(base_url: str) -> str:
+    """The postback URL to register with a task. Raises when no secret is configured."""
     secret = _secret()
     if not secret:
-        raise ValueError("DSEO_WEBHOOK_SECRET is not configured")
-    return hmac.new(secret.encode(), f"dseo-postback|{tag}".encode(), hashlib.sha256).hexdigest()
+        raise ValueError(f"{SECRET_ENV} is not configured")
+    # `$id` is DataforSEO's own placeholder for the task id and must stay literal.
+    return f"{base_url.rstrip('/')}/dseo/webhook?id=$id&{PARAM}={secret}"
 
 
-def postback_url(base_url: str, tag: str) -> str:
-    """The postback URL for a task targeting `tag`. `$id` is substituted by DataforSEO."""
-    return f"{base_url}/dseo/webhook?id=$id&sig={quote(sign_tag(tag), safe='')}"
-
-
-def verify_tag(tag: str, sig: str | None) -> bool:
-    if not tag or not sig or not _secret():
+def is_authentic(supplied: Optional[str]) -> bool:
+    secret = _secret()
+    if not secret or not supplied:
         return False
-    return hmac.compare_digest(sign_tag(tag), sig)
+    return hmac.compare_digest(supplied.encode(), secret.encode())
+
+
+def redact(value):
+    """Return `value` with the secret replaced wherever it appears in a string.
+
+    DataforSEO echoes each task's `postback_url` (secret included) back in its responses
+    and postbacks, so anything stored or returned from them goes through this first.
+    """
+    secret = _secret()
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    return value

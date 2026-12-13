@@ -1,13 +1,18 @@
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, EmailStr, HttpUrl
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, EmailStr, HttpUrl, model_validator
 from typing import List, Optional, Dict
 from enum import Enum
+from datetime import datetime, timezone
+import calendar
 import stripe
 import os
 import logging
 import requests
 
-from utils.api_docs import error, json_response
+from utils.dependencies import require_scope, verify_token
+from utils.scopes import RAW_PAYMENT_SCOPE
+from utils.logsafe import mask_email, mask_phone
+from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -15,6 +20,24 @@ router = APIRouter(tags=["Payments"])
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 TINYURL_API_KEY = os.getenv("TINYURL_API_KEY")
+
+# Until an insurer or authorised partner carries the risk, no real money may be taken. A live
+# Stripe key on its own is not enough: checkout also needs ALLOW_LIVE_PAYMENTS=true, so a key
+# pasted into the wrong environment cannot start charging customers.
+_LIVE_KEY_PREFIXES = ("sk_live_", "rk_live_")
+
+
+def assert_payments_allowed() -> None:
+    """Refuse to create a payment with a live Stripe key unless live payments are switched on."""
+    key = stripe.api_key or ""
+    live = key.startswith(_LIVE_KEY_PREFIXES)
+    allowed = os.getenv("ALLOW_LIVE_PAYMENTS", "false").strip().lower() == "true"
+    if live and not allowed:
+        logger.error("checkout refused: live Stripe key configured but ALLOW_LIVE_PAYMENTS is not true")
+        raise HTTPException(
+            status_code=503,
+            detail="Live payments are not enabled on this environment.",
+        )
 TINYURL_API_URL = "https://api.tinyurl.com/create"
 
 class ModeEnum(str, Enum):
@@ -157,6 +180,34 @@ class CheckoutSessionRequest(BaseModel):
         examples=["hosted_page"],
     )
 
+    initial_amount: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "**Subscriptions only.** An opening payment, in the smallest currency unit, charged "
+            "at checkout and covering the first month. `unit_amount` is then billed monthly "
+            "from month 2: the subscription starts with a trial that ends on the same day next "
+            "month. Use `initial_price_pence` from `/rate_request`. Rejected with `mode: payment`."
+        ),
+        examples=[14999],
+    )
+    initial_item_name: Optional[str] = Field(
+        default=None,
+        description=(
+            "Line name for the opening payment on the Checkout page. Defaults to "
+            "`<product_name> — initial payment (includes first month)`."
+        ),
+        examples=["Initial payment (includes first month)"],
+    )
+
+    @model_validator(mode="after")
+    def _initial_amount_needs_subscription(self):
+        # A one-off checkout has no month 2, so an opening payment there would be a
+        # second charge for the same cover. Refuse rather than drop it silently.
+        if self.initial_amount is not None and self.mode != ModeEnum.subscription:
+            raise ValueError("initial_amount is only valid when mode is 'subscription'")
+        return self
+
     model_config = {
         "json_schema_extra": {
             "example": {
@@ -200,10 +251,46 @@ def build_line_items(request: CheckoutSessionRequest):
             "interval_count": request.recurring_interval_count or 1
         }
 
-    return [{
+    line_items = [{
         "price_data": price_data,
         "quantity": request.quantity
     }]
+
+    # The opening payment: a one-off price (no `recurring`) in a subscription session is
+    # charged on the subscription's first invoice only.
+    if request.mode == "subscription" and request.initial_amount:
+        initial_product = {
+            "name": request.initial_item_name
+            or f"{request.product_name} — initial payment (includes first month)",
+        }
+        if request.product_images:
+            initial_product["images"] = request.product_images
+        line_items.insert(0, {
+            "price_data": {
+                "currency": request.currency,
+                "product_data": initial_product,
+                "unit_amount": request.initial_amount,
+            },
+            "quantity": 1,
+        })
+
+    return line_items
+
+
+def add_months(moment: datetime, months: int) -> datetime:
+    """`moment` moved by whole calendar months, clamped to the end of shorter months
+    (31 Jan + 1 month is 28/29 Feb)."""
+    month_index = moment.month - 1 + months
+    year = moment.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+def first_recurring_charge_at(now: Optional[datetime] = None) -> int:
+    """Unix time the monthly billing starts when an initial payment covers month 1."""
+    now = now or datetime.now(timezone.utc)
+    return int(add_months(now, 1).timestamp())
 
 def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
     """Find or create a Stripe Customer carrying the phone so Checkout pre-fills it."""
@@ -231,7 +318,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
             customer = stripe.Customer.modify(customer.id, **updates)
         logger.info(
             "checkout prefill: reusing customer %s (phone=%s, email=%s)",
-            customer.id, getattr(customer, "phone", None), getattr(customer, "email", None),
+            customer.id, mask_phone(getattr(customer, "phone", None)), mask_email(getattr(customer, "email", None)),
         )
         return customer.id
     create_params = {"phone": phone}
@@ -240,7 +327,7 @@ def _resolve_stripe_customer_id(email: Optional[str], phone: str) -> str:
     created = stripe.Customer.create(**create_params)
     logger.info(
         "checkout prefill: created customer %s (phone=%s, email=%s)",
-        created.id, getattr(created, "phone", None), getattr(created, "email", None),
+        created.id, mask_phone(getattr(created, "phone", None)), mask_email(getattr(created, "email", None)),
     )
     return created.id
 
@@ -269,9 +356,14 @@ def shorten_with_tinyurl(long_url: str) -> str:
 
 @router.post(
     "/generate_checkout_session",
+    # Charges any amount with no quote behind it: operators only, enforced even when
+    # ENFORCE_SCOPES=false. Customer journeys go through /basket/payment/create instead.
+    dependencies=[Depends(require_scope(RAW_PAYMENT_SCOPE, always_enforce=True))],
     summary="Create a Stripe Checkout session and a short payment link",
     response_description="The checkout URL, a shortened link, the session id, and pre-fill diagnostics.",
     responses={
+        401: UNAUTHORIZED,
+        403: FORBIDDEN,
         200: json_response(
             "The session was created. `checkout_url_short` is the TinyURL link, or the full Stripe URL if shortening failed.",
             {
@@ -309,14 +401,16 @@ def generate_checkout_session(request: CheckoutSessionRequest):
     `prefill_phone` and `prefill_email` fields in the response tell you what actually reached
     Stripe.
 
-    **This endpoint is not authenticated** and does not consult a quote — it charges whatever
-    amount it is given, so only call it from a trusted server-side context, never straight from a
-    browser. To create a link from a stored quote instead, use `POST /generate_payment_link`.
+    It requires a bearer token but does **not** consult a quote — it charges whatever amount it
+    is given, so only call it from a trusted server-side context, never straight from a browser. To create a link from a stored quote instead, use `POST /generate_payment_link`.
 
     Both a full `checkout_url` and a shortened `checkout_url_short` (via TinyURL) are returned;
     the short form is the one to put in an SMS. If TinyURL fails, `checkout_url_short` is the
     full Stripe URL instead, so a shortener outage never blocks checkout.
+
+    With a live Stripe key, checkout is refused with `503` unless `ALLOW_LIVE_PAYMENTS=true`.
     """
+    assert_payments_allowed()
     try:
         session_params = {
             "line_items": build_line_items(request),
@@ -326,6 +420,18 @@ def generate_checkout_session(request: CheckoutSessionRequest):
             "metadata": {**(request.metadata or {}), "internal_reference": request.internal_reference},
             "locale": request.locale if request.locale else None
         }
+        if request.mode == ModeEnum.subscription and request.initial_amount:
+            # Month 1 is paid for by the opening payment, so the first monthly charge is
+            # the same day next month. A trial defers the recurring line; the one-off line
+            # is still charged now, on the subscription's first invoice.
+            session_params["subscription_data"] = {
+                "trial_end": first_recurring_charge_at(),
+                "metadata": {
+                    "initial_amount": str(request.initial_amount),
+                    "recurring_amount": str(request.unit_amount * request.quantity),
+                },
+            }
+            session_params["metadata"]["initial_amount"] = str(request.initial_amount)
         if request.ui_mode == UiModeEnum.elements:
             # Elements sessions have no success/cancel pages: the customer stays on the
             # caller's page and only leaves (and comes back to return_url) for payment
@@ -350,12 +456,12 @@ def generate_checkout_session(request: CheckoutSessionRequest):
                 # fall back to plain email pre-fill below.
                 logger.warning(
                     "checkout prefill: customer resolution failed for phone=%s email=%s: %s",
-                    customer_phone, request.customer_email, ce,
+                    mask_phone(customer_phone), mask_email(request.customer_email), ce,
                 )
         else:
             logger.info(
                 "checkout prefill: no phone received (email=%s, ref=%s)",
-                request.customer_email, request.internal_reference,
+                mask_email(request.customer_email), request.internal_reference,
             )
         # Stripe rejects sessions with both `customer` and `customer_email`
         if "customer" not in session_params and request.customer_email:

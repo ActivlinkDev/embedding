@@ -58,9 +58,10 @@ def _restrict_to_tenant(doc: dict, client_key: str) -> dict | None:
     has_order = bool(orders_collection.find_one(
         {"customer_id": str(doc.get("_id")), "client_key": client_key}, {"_id": 1}))
 
-    # Consent is deliberately not a qualifying relationship: /get-or-create-customer is
-    # unauthenticated and records marketingPreferences for any known ClientKey, so anyone could
-    # manufacture it. Only devices and orders, written by authenticated/trusted paths, count.
+    # Consent is deliberately not a qualifying relationship: /get-or-create-customer lets a
+    # caller record marketingPreferences under its own ClientKey, so a tenant could manufacture
+    # one for a customer it has no claim on. Only devices and orders, written by trusted paths,
+    # count.
     if not owned and not has_order:
         return None
 
@@ -121,8 +122,8 @@ def get_customer_by_id(
     **Tenant scoping.** A customer record is shared between clients, so a caller pinned to a
     ClientKey only sees a customer it has a relationship with: a device in `devices` owned by
     its client, or an order placed under its ClientKey. Anyone else gets `404`, as if the id
-    did not exist. Consent in `marketingPreferences` does **not** count, because
-    `/get-or-create-customer` lets anyone record it. For such a caller `devices` and
+    did not exist. Consent in `marketingPreferences` does **not** count, because a caller can
+    record it through `/get-or-create-customer`. For such a caller `devices` and
     `marketingPreferences` are narrowed to its own entries.
     """
     try:

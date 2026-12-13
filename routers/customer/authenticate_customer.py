@@ -59,7 +59,7 @@ def authenticate_customer(
 
     The supplied number is compared against the customer's stored `telephone`, `phone` or
     `mobile` after normalising both to E.164, so `07700 900123` and `+447700900123` match. On
-    success an SMS code is sent to the number on record; verify it with
+    success an SMS code is sent and an `otp_fallback` cookie is set; verify it with
     `POST /otp/verify`, then call `POST /customer/mark-verified`.
 
     **Failure is reported in the body, not the status code.** A mismatch returns `200` with
@@ -121,12 +121,11 @@ def authenticate_customer(
         if matched:
             # Trigger OTP request flow: reuse OTP module helpers so we don't duplicate logic
             try:
+                # Same code path, limits and storage as POST /otp/request.
                 from routers.otp import issue_code, mask_destination
 
                 phone_norm = phone.strip()
-                # May raise HTTPException (SMS failure, send cap), which propagates. The code
-                # goes to the handset only — never into this response or a cookie.
-                reused = issue_code(phone_norm, "sms")
+                reused = issue_code(phone_norm, "sms")["reused"]
 
                 return {"authenticated": True, "otp_sent": True, "destination_masked": mask_destination(phone_norm), "reused": reused}
             except HTTPException:

@@ -1,11 +1,13 @@
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from bson import ObjectId
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Depends, Body, HTTPException
 import os
 
-from utils.api_docs import error, json_response
+from utils.dependencies import verify_token
+from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 from utils.mongo import require_client
 
 router = APIRouter(tags=["Customers"])
@@ -76,6 +78,24 @@ def upsert_marketing_preferences(
             return
 
 # --- Reusable Function ---
+def customer_match_query(telephone: str, email: str) -> Optional[dict]:
+    """The filter that finds an existing customer, or None when nothing identifying was given.
+
+    Blank values never take part: Stripe Checkout often collects no phone, and matching
+    `{"telephone": ""}` returned whichever customer also had none, so a payment's contracts and
+    address went to someone else. The email is matched literally (escaped), case-insensitively:
+    unescaped, `.` matched any character and `+` broke legitimate addresses.
+    """
+    clauses = []
+    tel = (telephone or "").strip()
+    if tel:
+        clauses.append({"telephone": tel})
+    mail = (email or "").strip()
+    if mail:
+        clauses.append({"email": {"$regex": f"^{re.escape(mail)}$", "$options": "i"}})
+    return {"$or": clauses} if clauses else None
+
+
 def get_or_create_customer(
     collection,
     name: str,
@@ -83,17 +103,12 @@ def get_or_create_customer(
     email: str
 ) -> (str, bool):
     """
-    Checks if a customer exists by telephone or email (case-insensitive).
+    Checks if a customer exists by telephone or email (case-insensitive, blanks ignored).
     Returns (customer_id, existing: bool).
-    If not found, creates and returns new id.
+    If not found, or nothing identifying was supplied, creates and returns a new id.
     """
-    query = {
-        "$or": [
-            {"telephone": telephone},
-            {"email": {"$regex": f"^{email}$", "$options": "i"}}
-        ]
-    }
-    existing = collection.find_one(query)
+    query = customer_match_query(telephone, email)
+    existing = collection.find_one(query) if query else None
     if existing:
         return str(existing["_id"]), True
     customer_doc = {"name": name, "telephone": telephone, "email": email}
@@ -103,9 +118,12 @@ def get_or_create_customer(
 # --- FastAPI Endpoint using the function ---
 @router.post(
     "/get-or-create-customer",
+    dependencies=[Depends(verify_token)],
     summary="Find a customer by phone or email, creating one if needed",
     response_description="The customer id, and whether they already existed.",
     responses={
+        401: UNAUTHORIZED,
+        403: FORBIDDEN,
         200: json_response(
             "A customer id, either matched or newly created. `existing` tells you which.",
             {"customerId": "6820f1c9a4b21d0f8c9e9001", "existing": False, "marketingPreferencesStored": True},
@@ -161,8 +179,8 @@ def get_or_create_customer_endpoint(
     under a tenant that does not exist. `marketingPreferences` without a `clientKey` is ignored,
     since there would be no client to attribute the consent to.
 
-    **This endpoint is not authenticated.** It is called during checkout, including from the
-    Stripe webhook. Only the id is returned, never the customer record.
+    Called during checkout; the Stripe webhook reuses the same lookup in-process rather than
+    over HTTP. Only the id is returned, never the customer record.
     """
     client_key = (clientKey or "").strip()
     if client_key and not clientkey_collection.find_one({"ClientKey": client_key}):
@@ -179,10 +197,3 @@ def get_or_create_customer_endpoint(
         stored = True
 
     return {"customerId": customer_id, "existing": existing, "marketingPreferencesStored": stored}
-
-# --- You can use the function elsewhere in the file too ---
-def use_customer():
-    cid, exists = get_or_create_customer(
-        customer_collection, "Bob", "5550000", "bob@example.com"
-    )
-    print("CustomerID:", cid, "| Exists:", exists)

@@ -1,12 +1,14 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from bson import ObjectId
 from routers.generate_payment_link import generate_checkout_session, CheckoutSessionRequest, ModeEnum
 import os
 
-from utils.api_docs import error, json_response
+from utils.dependencies import verify_token
+from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 from utils.mongo import require_client
+from routers.rate_request import assert_quote_purchasable
 
 router = APIRouter(tags=["Payments"])
 
@@ -72,9 +74,12 @@ class PaymentLinkRequest(BaseModel):
 
 @router.post(
     "/generate_payment_link",
+    dependencies=[Depends(verify_token)],
     summary="Create a payment link for one option of a stored quote",
     response_description="The same payload as `/generate_checkout_session`: URLs, session id and pre-fill diagnostics.",
     responses={
+        401: UNAUTHORIZED,
+        403: FORBIDDEN,
         200: json_response(
             "The Stripe session was created for the selected option.",
             {
@@ -117,7 +122,7 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
     product and option index are attached as metadata, so a completed payment can be reconciled
     from the webhook alone.
 
-    **This endpoint is not authenticated** — call it server-side, not from a browser. The
+    Call it server-side with a bearer token, not from a browser. The
     response is whatever `/generate_checkout_session` returns, including the shortened link.
     """
     # 1. Load quote from DB
@@ -129,6 +134,7 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
 
     if not quote:
         raise HTTPException(status_code=404, detail="Quote not found")
+    assert_quote_purchasable(quote)
 
     # 2. Find the product in responses by product_id
     responses = quote.get("responses", [])
@@ -149,6 +155,16 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
     except (ValueError, KeyError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid or missing rounded_price_pence in option")
 
+    # Subscriptions that open with a larger first payment covering month 1.
+    initial_amount = None
+    if option.get("mode") == "subscription" and option.get("initial_price_pence") is not None:
+        try:
+            initial_amount = int(option["initial_price_pence"])
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid initial_price_pence in option")
+        if initial_amount <= 0:
+            raise HTTPException(status_code=400, detail="Invalid initial_price_pence in option")
+
     # Use locale only if it exists
     locale = product.get("lang") if "lang" in product else None
 
@@ -157,6 +173,7 @@ def generate_quote_payment_link(req: PaymentLinkRequest):
         product_description=req.product_description or product.get("product_description"),
         product_images=req.product_images or product.get("product_images"),
         unit_amount=unit_amount,
+        initial_amount=initial_amount,
         currency=product.get("currency", "gbp").lower(),
         quantity=1,
         mode=ModeEnum(option.get("mode", "payment")),

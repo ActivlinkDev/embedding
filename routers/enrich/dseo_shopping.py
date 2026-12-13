@@ -1,9 +1,9 @@
 import os
+from utils.dseo_auth import postback_url as dseo_postback_url, redact as dseo_redact
 import base64
 import logging
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
-from utils.dseo_auth import postback_url as signed_postback_url
 from fastapi.responses import JSONResponse
 from bson import ObjectId
 from dotenv import load_dotenv
@@ -71,7 +71,7 @@ async def submit_dseo_shopping_task(masterSKUid: str, locale: str) -> dict:
     location_code = locale_doc.get("location_code") or 2826
     language_code = locale_doc.get("hl") or "en"
 
-    postback_url = signed_postback_url(DSEO_WEBHOOK_BASE_URL, masterSKUid)
+    postback_url = dseo_postback_url(DSEO_WEBHOOK_BASE_URL)
 
     payload = [
         {
@@ -100,7 +100,8 @@ async def submit_dseo_shopping_task(masterSKUid: str, locale: str) -> dict:
         )
         response.raise_for_status()
 
-    result = response.json()
+    # DataforSEO echoes postback_url, secret included, back in the task data.
+    result = dseo_redact(response.json())
     logger.info("[dseo_shopping] Task submitted successfully tag=%s", masterSKUid)
     return result
 

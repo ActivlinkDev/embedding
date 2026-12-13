@@ -5,6 +5,7 @@ import os, hashlib, hmac, secrets, datetime
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
 from utils.mongo import get_client
+from utils.scopes import PORTAL_PERMISSION_REQUIRES, PORTAL_PERMISSIONS, unknown_portal_permissions
 
 router = APIRouter(prefix="/portal", tags=["Portal"])
 
@@ -55,6 +56,63 @@ def _get_collections():
     return _users, _keys
 
 
+_ALL_PERMISSIONS = list(PORTAL_PERMISSIONS)
+_USERS_PERMISSION = "users"
+
+_PERMISSIONS_DESCRIPTION = (
+    "What the user may do in the portal: "
+    + ", ".join(f"`{name}` — {text}" for name, text in PORTAL_PERMISSIONS.items())
+    + " The frontend enforces these; this API only stores and reports them."
+)
+
+
+def _permissions_of(user: dict) -> list[str]:
+    """A user stored before permissions existed could do everything, so still can."""
+    stored = user.get("permissions")
+    if not isinstance(stored, list):
+        return list(_ALL_PERMISSIONS)
+    return [p for p in _ALL_PERMISSIONS if p in stored]
+
+
+def _clean_permissions(requested: list[str]) -> list[str]:
+    unknown = unknown_portal_permissions(requested)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown permission(s): {', '.join(unknown)}")
+    missing = [f"'{p}' requires '{needs}'" for p, needs in PORTAL_PERMISSION_REQUIRES.items()
+               if p in requested and needs not in requested]
+    if missing:
+        raise HTTPException(status_code=422, detail="; ".join(missing))
+    return [p for p in _ALL_PERMISSIONS if p in requested]
+
+
+def _user_admin_query(client_id: str, exclude_username: str | None = None) -> dict:
+    """Users of a client who can manage users — including legacy users with no permissions field."""
+    query: dict = {
+        "client_id": client_id,
+        # None matches a missing field and an explicit null alike, both of which mean "legacy".
+        "$or": [{"permissions": _USERS_PERMISSION}, {"permissions": None}],
+    }
+    if exclude_username is not None:
+        query["username"] = {"$ne": exclude_username}
+    return query
+
+
+_CHANGED_MEANWHILE = "This user was changed by someone else at the same time. Reload and try again."
+
+
+def _unchanged_since(doc: dict) -> dict:
+    """Match `doc` only if its permissions are still what was read, so a decision made on that
+    read cannot land on a user someone else has changed since. None matches a missing field."""
+    stored = doc.get("permissions")
+    return {"_id": doc["_id"], "permissions": stored if isinstance(stored, list) else None}
+
+
+_LAST_USER_ADMIN = (
+    "Refusing to remove the last user who can manage users for this client. "
+    "Give another user the 'users' permission first."
+)
+
+
 def _get_client_keys(keys_col, client_id: str) -> list:
     """Return all clientkeys for the given client_id as [{clientKey, source}]."""
     docs = list(keys_col.find({"Client_ID": client_id}, {"ClientKey": 1, "Source": 1, "_id": 0}))
@@ -95,6 +153,7 @@ class LoginResponse(BaseModel):
     clientKeys: list[ClientKeyEntry] = Field(
         ..., description="Every ClientKey belonging to that client. Never empty — login fails with `404` if there are none."
     )
+    permissions: list[str] = Field(..., description=_PERMISSIONS_DESCRIPTION, examples=[["sku", "sku:delete", "users", "styles"]])
 
 
 class CreateUserRequest(BaseModel):
@@ -118,6 +177,14 @@ class CreateUserRequest(BaseModel):
         ),
         examples=["ACME-UK"],
     )
+    permissions: list[str] | None = Field(
+        None,
+        description=(
+            "Optional. " + _PERMISSIONS_DESCRIPTION + " Omitted means every permission, which is "
+            "what users created before permissions existed hold. Unknown names return `422`."
+        ),
+        examples=[["sku"]],
+    )
 
     model_config = {
         "json_schema_extra": {
@@ -125,6 +192,7 @@ class CreateUserRequest(BaseModel):
                 "username": "sam.reeves",
                 "password": "<your-portal-password>",
                 "clientId": "ACME-UK",
+                "permissions": ["sku"],
             }
         }
     }
@@ -134,6 +202,7 @@ class CreateUserResponse(BaseModel):
     username: str = Field(..., description="The created user's username.", examples=["sam.reeves"])
     clientId: str = Field(..., description="The client they belong to.", examples=["ACME-UK"])
     role: str = Field(..., description="Always `user` — the API creates no other role.", examples=["user"])
+    permissions: list[str] = Field(..., description=_PERMISSIONS_DESCRIPTION, examples=[["sku"]])
     created_at: str = Field(..., description="UTC ISO-8601 timestamp.", examples=["2026-08-06T10:14:52.113000Z"])
 
 
@@ -141,7 +210,16 @@ class PortalUserEntry(BaseModel):
     username: str = Field(..., description="The user's username, unique portal-wide.", examples=["sam.reeves"])
     clientId: str = Field(..., description="The client they belong to.", examples=["ACME-UK"])
     role: str = Field(..., description="Always `user` for API-created accounts.", examples=["user"])
+    permissions: list[str] = Field(..., description=_PERMISSIONS_DESCRIPTION, examples=[["sku"]])
     created_at: str | None = Field(None, description="Null for users created before this was recorded.", examples=["2026-08-06T10:14:52.113000Z"])
+
+
+class UpdatePermissionsRequest(BaseModel):
+    permissions: list[str] = Field(
+        ...,
+        description="**Mandatory.** The complete new list — it replaces, not merges. " + _PERMISSIONS_DESCRIPTION,
+        examples=[["sku", "sku:delete"]],
+    )
 
 
 class ListUsersResponse(BaseModel):
@@ -198,6 +276,7 @@ class UpdateStylesRequest(BaseModel):
                     {"clientKey": "acme_uk_live", "source": "web"},
                     {"clientKey": "acme_uk_pos", "source": "pos"},
                 ],
+                "permissions": ["sku", "sku:delete", "users", "styles"],
             },
         ),
         401: error("Unknown username or wrong password.", "Invalid credentials"),
@@ -236,6 +315,7 @@ def portal_login(body: LoginRequest, _: None = Depends(verify_token)):
         username=user["username"],
         clientId=client_id,
         clientKeys=client_keys,
+        permissions=_permissions_of(user),
     )
 
 
@@ -281,6 +361,7 @@ def update_client_styles(body: UpdateStylesRequest, _: None = Depends(verify_tok
                 "username": "sam.reeves",
                 "clientId": "ACME-UK",
                 "role": "user",
+                "permissions": ["sku"],
                 "created_at": "2026-08-06T10:14:52.113000Z",
             },
         ),
@@ -300,11 +381,12 @@ def create_portal_user(body: CreateUserRequest, _: None = Depends(verify_token))
 
     The password is hashed with PBKDF2-SHA256 (260,000 iterations, per-user salt) before
     storage; the plain value is never persisted or returned. Every user is created with
-    `role: "user"` — this endpoint cannot create privileged roles.
+    `role: "user"`; what they may do is set by `permissions`.
 
     Usernames are unique across the entire portal, enforced by a unique index. If that index
     cannot be created the request fails with `503` rather than risk duplicate usernames.
     """
+    permissions = _ALL_PERMISSIONS if body.permissions is None else _clean_permissions(body.permissions)
     _ensure_index()
     users_col, keys_col = _get_collections()
 
@@ -318,6 +400,7 @@ def create_portal_user(body: CreateUserRequest, _: None = Depends(verify_token))
         "password_hash": _hash_password(body.password),
         "client_id": body.clientId,
         "role": "user",
+        "permissions": list(permissions),
         "created_at": now,
     }
     try:
@@ -331,6 +414,7 @@ def create_portal_user(body: CreateUserRequest, _: None = Depends(verify_token))
         username=body.username,
         clientId=body.clientId,
         role="user",
+        permissions=list(permissions),
         created_at=now.isoformat() + "Z",
     )
 
@@ -341,6 +425,19 @@ def _serialize_created_at(value) -> str | None:
     if isinstance(value, datetime.datetime):
         return value.isoformat() + "Z"
     return str(value)
+
+
+_USER_PROJECTION = {"username": 1, "client_id": 1, "role": 1, "permissions": 1, "created_at": 1, "_id": 0}
+
+
+def _entry(doc: dict) -> PortalUserEntry:
+    return PortalUserEntry(
+        username=doc.get("username", ""),
+        clientId=doc.get("client_id", ""),
+        role=doc.get("role", "user"),
+        permissions=_permissions_of(doc),
+        created_at=_serialize_created_at(doc.get("created_at")),
+    )
 
 
 @router.get(
@@ -358,12 +455,14 @@ def _serialize_created_at(value) -> str | None:
                         "username": "jane.okafor",
                         "clientId": "ACME-UK",
                         "role": "user",
+                        "permissions": ["sku", "sku:delete", "users", "styles"],
                         "created_at": "2026-01-14T09:32:11Z",
                     },
                     {
                         "username": "sam.reeves",
                         "clientId": "ACME-UK",
                         "role": "user",
+                        "permissions": ["sku"],
                         "created_at": "2026-08-06T10:14:52.113000Z",
                     },
                 ]
@@ -392,20 +491,117 @@ def list_portal_users(
     both return `{"users": []}`.
     """
     users_col, _ = _get_collections()
-    docs = users_col.find(
-        {"client_id": clientId},
-        {"username": 1, "client_id": 1, "role": 1, "created_at": 1, "_id": 0},
-    ).sort("username", 1)
-    users = [
-        PortalUserEntry(
-            username=d.get("username", ""),
-            clientId=d.get("client_id", ""),
-            role=d.get("role", "user"),
-            created_at=_serialize_created_at(d.get("created_at")),
-        )
-        for d in docs
-    ]
-    return ListUsersResponse(users=users)
+    docs = users_col.find({"client_id": clientId}, _USER_PROJECTION).sort("username", 1)
+    return ListUsersResponse(users=[_entry(d) for d in docs])
+
+
+_CLIENT_ID_QUERY = Query(
+    ...,
+    description=(
+        "**Mandatory.** The user must belong to this client, so a username alone will not match. "
+        "Not checked against the caller's own tenant — see `DELETE /portal/users/{username}`."
+    ),
+    examples=["ACME-UK"],
+)
+
+
+@router.get(
+    "/users/{username}",
+    response_model=PortalUserEntry,
+    summary="Fetch one portal user",
+    response_description="The user's current client and permissions.",
+    responses=secured({
+        200: json_response(
+            "The user exists under that client.",
+            {
+                "username": "sam.reeves",
+                "clientId": "ACME-UK",
+                "role": "user",
+                "permissions": ["sku"],
+                "created_at": "2026-08-06T10:14:52.113000Z",
+            },
+        ),
+        404: error("No user matches that username for that client.", "User not found"),
+        503: error("`MONGO_URI` is not configured on this deployment.", "Database not configured"),
+    }),
+)
+def get_portal_user(username: str, clientId: str = _CLIENT_ID_QUERY, _: None = Depends(verify_token)):
+    """
+    Read one portal user's current permissions.
+
+    The frontend calls this on every portal request so that deleting a user, or narrowing their
+    permissions, takes effect immediately rather than when their session cookie expires.
+    """
+    users_col, _ = _get_collections()
+    doc = users_col.find_one({"username": username, "client_id": clientId}, _USER_PROJECTION)
+    if not doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    return _entry(doc)
+
+
+@router.patch(
+    "/users/{username}",
+    response_model=PortalUserEntry,
+    summary="Replace a portal user's permissions",
+    response_description="The user after the change.",
+    responses=secured({
+        200: json_response(
+            "The permissions were replaced.",
+            {
+                "username": "sam.reeves",
+                "clientId": "ACME-UK",
+                "role": "user",
+                "permissions": ["sku", "sku:delete"],
+                "created_at": "2026-08-06T10:14:52.113000Z",
+            },
+        ),
+        404: error("No user matches that username for that client.", "User not found"),
+        409: error(
+            "This would leave the client with nobody able to manage users, or the user was "
+            "changed by another request at the same time.",
+            _LAST_USER_ADMIN,
+        ),
+        503: error("`MONGO_URI` is not configured on this deployment.", "Database not configured"),
+    }),
+)
+def update_portal_user_permissions(
+    username: str,
+    body: UpdatePermissionsRequest,
+    clientId: str = _CLIENT_ID_QUERY,
+    _: None = Depends(verify_token),
+):
+    """
+    Replace a portal user's permissions with the given list.
+
+    Taking `users` away from the client's last holder of it is refused with `409`, so a client
+    can never lock itself out of user management. Unknown permission names return `422`.
+
+    This API does not know which portal user is asking: the frontend checks that the caller holds
+    `users` and grants nothing it does not hold itself.
+    """
+    permissions = _clean_permissions(body.permissions)
+    users_col, _ = _get_collections()
+    doc = users_col.find_one({"username": username, "client_id": clientId})
+    if not doc:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    previous = doc.get("permissions")
+    losing_admin = _USERS_PERMISSION in _permissions_of(doc) and _USERS_PERMISSION not in permissions
+    if losing_admin and users_col.count_documents(_user_admin_query(clientId, exclude_username=username)) == 0:
+        raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
+
+    written = users_col.update_one(_unchanged_since(doc), {"$set": {"permissions": permissions}})
+    if written.matched_count == 0:
+        raise HTTPException(status_code=409, detail=_CHANGED_MEANWHILE)
+
+    # Two admins demoting each other at once can each see the other as the survivor. Whichever
+    # write lands second finds nobody left and puts its user back.
+    if losing_admin and users_col.count_documents(_user_admin_query(clientId)) == 0:
+        restore = {"$set": {"permissions": previous}} if isinstance(previous, list) else {"$unset": {"permissions": ""}}
+        users_col.update_one({"_id": doc["_id"], "permissions": permissions}, restore)
+        raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
+
+    return _entry(users_col.find_one({"_id": doc["_id"]}, _USER_PROJECTION))
 
 
 @router.delete(
@@ -418,6 +614,11 @@ def list_portal_users(
             "No user matches that username **for that client** — the same response as a user "
             "that exists under a different client.",
             "User not found",
+        ),
+        409: error(
+            "This is the client's last user who can manage users, or the user was changed by "
+            "another request at the same time.",
+            _LAST_USER_ADMIN,
         ),
         503: error("`MONGO_URI` is not configured on this deployment.", "Database not configured"),
     }),
@@ -449,9 +650,27 @@ def delete_portal_user(
     not the `clientId` parameter, as the control.
 
     The operation is idempotent in effect — deleting an already-deleted user returns `404`.
+
+    Deleting the client's last user who holds `users` is refused with `409`, so a client can
+    never lock itself out of user management.
     """
     users_col, _ = _get_collections()
-    result = users_col.delete_one({"username": username, "client_id": clientId})
-    if result.deleted_count == 0:
+    doc = users_col.find_one({"username": username, "client_id": clientId})
+    if not doc:
         raise HTTPException(status_code=404, detail="User not found")
+
+    was_admin = _USERS_PERMISSION in _permissions_of(doc)
+    if was_admin and users_col.count_documents(_user_admin_query(clientId, exclude_username=username)) == 0:
+        raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
+
+    result = users_col.delete_one(_unchanged_since(doc))
+    if result.deleted_count == 0:
+        if users_col.find_one({"_id": doc["_id"]}, {"_id": 1}) is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        raise HTTPException(status_code=409, detail=_CHANGED_MEANWHILE)
+
+    # Same race as the permissions update: if a concurrent change left nobody, undo this delete.
+    if was_admin and users_col.count_documents(_user_admin_query(clientId)) == 0:
+        users_col.insert_one(doc)
+        raise HTTPException(status_code=409, detail=_LAST_USER_ADMIN)
     return {"ok": True, "message": "User deleted successfully"}
