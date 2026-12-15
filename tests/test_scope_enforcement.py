@@ -91,3 +91,47 @@ def test_log_only_mode_still_enforces_credential_management(monkeypatch):
     assert r.status_code == 403
     assert r.json()["detail"] == "Missing required scope: admin:clients"
     assert client.get("/auth/clients", headers=_auth(ROLES["sales-agent"])).status_code == 403
+
+
+def _sku_scope_check():
+    import utils.dependencies as deps
+    from types import SimpleNamespace
+
+    check = deps.require_scope("sku")
+
+    def run(scopes, method):
+        request = SimpleNamespace(method=method, url=SimpleNamespace(path="/sku/x"), state=SimpleNamespace(caller={"client_id": "t", "scopes": scopes}))
+        return check(request, None)
+
+    return run
+
+
+def test_sku_read_allows_get_but_never_a_write():
+    from fastapi import HTTPException
+
+    run = _sku_scope_check()
+    assert run(["sku:read"], "GET")["scopes"] == ["sku:read"]
+    assert run(["sku:read"], "HEAD")
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        with pytest.raises(HTTPException) as exc:
+            run(["sku:read"], method)
+        assert exc.value.status_code == 403
+    assert run(["sku"], "POST")
+
+
+def test_sku_read_does_not_open_other_domains():
+    from fastapi import HTTPException
+    import utils.dependencies as deps
+    from types import SimpleNamespace
+
+    check = deps.require_scope("device")
+    request = SimpleNamespace(method="GET", url=SimpleNamespace(path="/x"), state=SimpleNamespace(caller={"client_id": "t", "scopes": ["sku:read"]}))
+    with pytest.raises(HTTPException):
+        check(request, None)
+
+
+def test_sales_agent_reaches_search_but_not_sku_writes():
+    headers = _auth(ROLES["sales-agent"])
+    assert client.post("/sku/delete_custom_sku", json={}, headers=headers).status_code == 403
+    r = client.get("/sku/master_search?q=x", headers=headers)
+    assert r.status_code != 403  # reaches the handler (400: query too short)

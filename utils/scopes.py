@@ -17,9 +17,15 @@ ADMIN_SCOPE = "admin:clients"
 RAW_PAYMENT_SCOPE = "payment:raw"
 CLIENT_KEY_WILDCARD_SCOPE = "clientkey:*"
 
+# A router guarded by the key may also be reached by GET/HEAD with the value. Only for routers whose
+# GET routes are read-only.
+READ_ONLY_SCOPES = {"sku": "sku:read"}
+
 # One scope per domain: a holder may read and write everything in that domain.
 SCOPES: dict[str, str] = {
     "sku": "Search, create, update and delete SKU catalogue data (routers/sku/*).",
+    "sku:read": "Read-only SKU access: GET routes under routers/sku/* (master_search, quick_search, "
+                "get_custom_sku, lookup_custom_sku). Never allows a write; `sku` is still needed for those.",
     "device": "Register, assign and look up devices (device_register, embedded_register_device, "
               "assign_device_collection, assign_product_by_device_id, product_assignment, devices/*, "
               "service_requests/* repair bookings).",
@@ -57,7 +63,7 @@ ROLES: dict[str, list[str]] = {
     # A partner or AI agent selling cover for one tenant (issue with --client-key): find the
     # product, register it, quote it, build a basket and hand the customer a checkout link.
     # No SMS, contracts admin, portal or catalogue writes.
-    "sales-agent": ["catalog", "device", "quote", "basket", "payment"],
+    "sales-agent": ["catalog", "sku:read", "device", "quote", "basket", "payment"],
     # An integration that maintains one tenant's catalogue. Issue with --client-key.
     "sku-editor": ["sku", "catalog"],
 }

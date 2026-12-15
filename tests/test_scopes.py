@@ -26,7 +26,7 @@ def test_admin_role_is_the_wildcard():
 
 def test_unknown_scopes_flags_typos_and_retired_names():
     assert scopes.unknown_scopes(["*", "sku", "clientkey:*"]) == []
-    assert scopes.unknown_scopes(["sku:read", "skus"]) == ["sku:read", "skus"]
+    assert scopes.unknown_scopes(["sku:write", "skus"]) == ["sku:write", "skus"]
 
 
 def test_shared_constants_come_from_one_place():
@@ -40,12 +40,12 @@ def test_shared_constants_come_from_one_place():
 def test_create_client_rejects_unknown_scope_before_writing(monkeypatch):
     created = []
     monkeypatch.setattr(auth, "create_service_client", lambda **kw: created.append(kw))
-    body = auth.CreateClientRequest(client_id="acme-catalog", scopes=["sku", "sku:read"])
+    body = auth.CreateClientRequest(client_id="acme-catalog", scopes=["sku", "sku:write"])
 
     with pytest.raises(HTTPException) as exc:
         auth.create_client(body, caller={"client_id": "admin"})
 
-    assert exc.value.status_code == 422 and "sku:read" in exc.value.detail
+    assert exc.value.status_code == 422 and "sku:write" in exc.value.detail
     assert created == []
 
 
@@ -58,3 +58,8 @@ def test_create_client_accepts_a_role_preset(monkeypatch):
 
     assert result.scopes == ["sku", "catalog"]
     assert created[0]["scopes"] == ["sku", "catalog"] and created[0]["created_by"] == "admin"
+
+
+def test_sku_read_is_a_known_scope_and_part_of_the_sales_agent_role():
+    assert scopes.unknown_scopes(["sku:read"]) == []
+    assert "sku:read" in scopes.ROLES["sales-agent"] and "sku" not in scopes.ROLES["sales-agent"]
