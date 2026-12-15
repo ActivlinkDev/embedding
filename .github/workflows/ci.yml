@@ -19,7 +19,7 @@ jobs:
           # Railway's version is not pinned in this repo (Procfile only); 3.13 is what the suite is run on.
           python-version: '3.13'
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -r mcp_server/requirements.txt
       - name: pytest
         # Dummy values: the suite uses fakes, never a real database, Stripe or OpenAI.
         env:
