@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-pytest.importorskip("mcp")
+pytest.importorskip("mcp")  # absent from the API job; the mcp-server CI job installs it
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 

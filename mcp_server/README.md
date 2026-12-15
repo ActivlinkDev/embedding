@@ -25,7 +25,7 @@ python scripts/issue_service_client.py --client-id mcp-acme --role sales-agent -
 ## Run
 
 ```bash
-pip install -r mcp_server/requirements.txt
+pip install -r mcp_server/requirements.txt   # needs pydantic>=2.12, so keep it out of the API environment
 export ACTIVLINK_API_URL=https://api.example.com
 export ACTIVLINK_CLIENT_ID=mcp-acme ACTIVLINK_CLIENT_SECRET=...
 export ACTIVLINK_CLIENT_KEY=acme_uk_live   # optional; when set the model cannot choose another tenant
