@@ -68,6 +68,15 @@ def test_register_forces_configured_clientkey_and_strips_qr():
     assert out["ok"] and out["registration_id"] == "r1" and "registration_qr" not in out
 
 
+def test_search_tools_use_the_sku_prefixed_routes():
+    rec = Recorder()
+    mcp, _ = build(rec)
+    call(mcp, "search_catalogue", {"q": "bosch"})
+    call(mcp, "search_client_skus", {"q": "bosch"})
+    paths = [c.url.path for c in rec.calls if c.url.path != "/auth/token"]
+    assert paths == ["/sku/master_search", "/sku/quick_search"]
+
+
 def test_other_tenant_is_refused_without_calling_api():
     rec = Recorder()
     mcp, _ = build(rec)

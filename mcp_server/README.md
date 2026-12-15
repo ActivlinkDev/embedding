@@ -10,17 +10,19 @@ checks and tenant pinning exactly as the frontend's do.
 | --- | --- | --- |
 | `lookup_client` | read | `GET /get-client` |
 | `lookup_locale` | read | `GET /locale/locale-details` |
-| `search_catalogue` | read | `GET /master_search` |
-| `search_client_skus` | read | `GET /quick_search` |
+| `search_catalogue` | read | `GET /sku/master_search` |
+| `search_client_skus` | read | `GET /sku/quick_search` |
 | `register_devices` | **write, not idempotent** | `POST /register` |
 
 ## Credential
 
-Issue a pinned credential with the `sales-agent` role (scopes `catalog device quote basket payment`):
+The two search tools hit routes guarded by the `sku` scope, which the `sales-agent` role lacks (403). Issue a pinned credential with an explicit scope list instead:
 
 ```bash
-python scripts/issue_service_client.py --client-id mcp-acme --role sales-agent --client-key acme_uk_live --created-by you
+python scripts/issue_service_client.py --client-id mcp-acme --scopes "catalog device sku" --client-key acme_uk_live --created-by you
 ```
+
+Caveat: `sku` also lets the credential create, update and delete that tenant's SKUs through the API directly. This server exposes none of those, but a leaked secret could. A read-only search scope would be a backend change; until then, if you only need registration, issue `--scopes "catalog device"` and the search tools will return 403.
 
 ## Run
 

@@ -123,7 +123,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             params["locale"] = loc
         try:
             params["clientKey"] = api.resolve_client_key(clientkey)
-            return {"ok": True, "results": await api.request("GET", "/master_search", params=params)}
+            return {"ok": True, "results": await api.request("GET", "/sku/master_search", params=params)}
         except ApiError as e:
             return _fail(e)
 
@@ -140,7 +140,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             params["locale"] = loc
         try:
             params["clientKey"] = api.resolve_client_key(clientkey)
-            return {"ok": True, "results": await api.request("GET", "/quick_search", params=params)}
+            return {"ok": True, "results": await api.request("GET", "/sku/quick_search", params=params)}
         except ApiError as e:
             return _fail(e)
 
