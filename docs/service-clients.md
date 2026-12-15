@@ -232,6 +232,7 @@ holder may read and write everything in it.
 | Scope | Covers |
 | --- | --- |
 | `sku` | SKU catalogue: search, create, update, delete (`routers/sku/*`) |
+| `sku:read` | Read-only SKU access: only `GET`/`HEAD` on `routers/sku/*` (search, get, lookup). Never a write. |
 | `device` | Device registration, assignment and lookup |
 | `contract` | Contract and order search, fetch, cancel, resend |
 | `contract:jobs` | Cross-tenant maintenance sweeps (`/contracts/jobs/*`) |
@@ -267,6 +268,7 @@ Issue credentials by role (`--role`) rather than by hand-typed list:
 | --- | --- | --- |
 | `admin` | `*` | Platform operators only — keep it with a person or the CLI, never in a deployed service. |
 | `frontend` | every scope except `admin:clients` | The Next.js frontend. It never calls `/auth/clients`, so withholding that scope costs nothing and means a leaked frontend secret cannot mint new credentials that outlive its rotation. |
+| `sales-agent` | `catalog sku:read device quote basket payment` | A partner or AI agent (including the MCP server) selling cover for one tenant. Issue with `--client-key`. Can search the catalogue but not change it. |
 | `sku-editor` | `sku catalog` | An integration maintaining one tenant's catalogue. Issue with `--client-key`. |
 
 ```bash
@@ -322,7 +324,7 @@ expire (at most `ACCESS_TOKEN_EXPIRES_MINUTES`). To kill outstanding tokens righ
 | `401 Invalid or missing token` on other routes | Expired token; token signed with a different `JWT_SIGNING_SECRET`; `iss` does not match `JWT_ISSUER`; or the header is not `Authorization: Bearer <token>`. | Re-request a token; confirm both env vars match across environments. |
 | `403 Caller is scoped to ClientKey x` | A pinned caller asked for another client's data. | Use the right ClientKey, or issue a credential with `client_key: null` if the caller legitimately spans clients (§7). |
 | `403 Missing required scope: x` | The caller's `scopes` lack that scope. Only `/auth/clients` (`admin:clients`) returns this today. | Issue a credential with the right scopes (§7). |
-| `422 Unknown scope(s): x` from `POST /auth/clients` or the CLI | `x` is not in `utils/scopes.py` — a typo, or a pre-taxonomy name such as `sku:read`. | Use a name from the §7 table, or `--role`. |
+| `422 Unknown scope(s): x` from `POST /auth/clients` or the CLI | `x` is not in `utils/scopes.py` — a typo, or a pre-taxonomy name such as `sku:write`. | Use a name from the §7 table, or `--role`. |
 | `ServiceClient 'x' already exists` | `client_id` collides with the unique index. | Pick a different id, or deactivate/delete the old document first. |
 | `[jwt_auth] Could not create ServiceClient index: …` in logs | The Mongo user cannot create indexes. | Create the unique index manually (§4). |
 | Legacy `[AUTH-DEPRECATED]` warnings in logs | A caller is still using the shared `API_TOKEN`. | Migrate it (§10). |

@@ -15,7 +15,7 @@ from mcp_server.tools import register_tools  # noqa: E402
 
 
 def settings(client_key="acme_uk"):
-    return Settings("http://api", "cid", "secret", client_key, "en_GB", 5)
+    return Settings("http://api", "cid", "secret", "service", client_key, "en_GB", 5)
 
 
 def build(handler, client_key="acme_uk"):
@@ -172,3 +172,107 @@ def test_config_requires_credentials(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(ConfigError):
         Settings.from_env()
+
+
+# ---- hosted HTTP: callers authenticate with their own Activlink token ----
+
+import base64  # noqa: E402
+
+from mcp_server.api import caller_token  # noqa: E402
+from mcp_server.server import BearerPassthrough  # noqa: E402
+
+
+def fake_jwt(**claims):
+    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()  # noqa: E731
+    return f"{enc({'alg': 'HS256'})}.{enc(claims)}.sig"
+
+
+def passthrough(handler, client_key=None):
+    s = Settings("http://api", None, None, "passthrough", client_key, "en_GB", 5)
+    api = ActivlinkApi(s, transport=httpx.MockTransport(handler))
+    mcp = MCPServer("t")
+    register_tools(mcp, api)
+    return mcp
+
+
+def test_passthrough_forwards_callers_token_and_defaults_to_its_pinned_tenant():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"status": "matched"})
+
+    mcp = passthrough(handler)
+    token = fake_jwt(sub="agent", client_key="acme_uk", scopes=["device"])
+
+    async def run():
+        caller_token.set(token)
+        return await mcp.call_tool("register_devices", {"locale": "en_GB", "devices": [DEVICE]})
+
+    out = structured(asyncio.run(run()))
+    assert out["ok"]
+    assert [r.url.path for r in seen] == ["/register"]  # no /auth/token exchange
+    assert seen[0].headers["authorization"] == f"Bearer {token}"
+    assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
+
+
+def test_passthrough_without_a_token_never_calls_the_api():
+    seen = []
+    mcp = passthrough(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    out = structured(call(mcp, "lookup_locale", {"locale": "en_GB"}))
+    assert out["status"] == 401 and seen == []
+
+
+def test_passthrough_api_403_is_surfaced_not_retried():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(403, json={"detail": "Caller is scoped to ClientKey acme_uk"})
+
+    mcp = passthrough(handler)
+
+    async def run():
+        caller_token.set(fake_jwt(client_key="acme_uk"))
+        return await mcp.call_tool("search_catalogue", {"q": "bosch"})
+
+    out = structured(asyncio.run(run()))
+    assert out["status"] == 403 and "scoped" in out["error"] and len(seen) == 1
+
+
+def test_passthrough_refuses_a_tenant_other_than_the_tokens_without_calling_api():
+    seen = []
+    mcp = passthrough(lambda r: seen.append(r) or httpx.Response(200, json={}))
+
+    async def run():
+        caller_token.set(fake_jwt(client_key="acme_uk"))
+        return await mcp.call_tool("search_catalogue", {"q": "bosch", "clientkey": "rival"})
+
+    out = structured(asyncio.run(run()))
+    assert out["status"] == 403 and seen == []
+
+
+def test_http_middleware_rejects_missing_bearer_and_exposes_token():
+    captured = {}
+
+    async def inner(scope, receive, send):
+        captured["token"] = caller_token.get()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    app = BearerPassthrough(inner)
+
+    async def hit(headers):
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await app({"type": "http", "headers": headers}, None, send)
+        return sent[0]["status"]
+
+    assert asyncio.run(hit([])) == 401
+    assert asyncio.run(hit([(b"authorization", b"Basic abc")])) == 401
+    assert "token" not in captured
+    assert asyncio.run(hit([(b"authorization", b"Bearer abc.def.ghi")])) == 200
+    assert captured["token"] == "abc.def.ghi" and caller_token.get() is None

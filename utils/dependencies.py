@@ -11,7 +11,7 @@ import jwt
 from utils.jwt_auth import decode_jwt, LEGACY_API_TOKEN
 # CLIENT_KEY_WILDCARD_SCOPE grants every tenant. Tenant access is fail-closed, so a caller with no
 # client_key binding needs it to reach any tenant data at all.
-from utils.scopes import ADMIN_SCOPE, CLIENT_KEY_WILDCARD_SCOPE, RAW_PAYMENT_SCOPE
+from utils.scopes import ADMIN_SCOPE, CLIENT_KEY_WILDCARD_SCOPE, RAW_PAYMENT_SCOPE, READ_ONLY_SCOPES
 
 load_dotenv()
 
@@ -259,7 +259,9 @@ def require_scope(scope: str, *, always_enforce: bool = False):
     def _check(request: Request, _: None = Depends(verify_token)) -> dict:
         caller = getattr(request.state, "caller", {}) or {}
         scopes = caller.get("scopes", [])
-        if scope not in scopes and "*" not in scopes:
+        read_scope = READ_ONLY_SCOPES.get(scope)
+        read_only_ok = bool(read_scope) and read_scope in scopes and request.method in ("GET", "HEAD")
+        if scope not in scopes and "*" not in scopes and not read_only_ok:
             logger.warning(
                 "[AUTH-SCOPE] ServiceClient '%s' lacks scope '%s' for %s%s",
                 caller.get("client_id"), scope, request.url.path,

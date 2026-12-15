@@ -6,7 +6,10 @@ configured tenant, so a prompt-injected model cannot even ask for another one.
 """
 from __future__ import annotations
 
+import base64
+import json as jsonlib
 import time
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -14,6 +17,19 @@ import httpx
 from .config import Settings
 
 TOKEN_REFRESH_MARGIN_SECONDS = 60
+
+# The calling agent's own Activlink JWT, set per request by the HTTP auth middleware.
+caller_token: ContextVar[str | None] = ContextVar("activlink_caller_token", default=None)
+
+
+def unverified_claims(token: str) -> dict:
+    """Read a JWT's payload WITHOUT verifying it. Only ever used to pick a default tenant: the
+    API verifies the signature and tenant pin on every call, so a forged claim gains nothing."""
+    try:
+        payload = token.split(".")[1]
+        return jsonlib.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError):
+        return {}
 
 
 class ApiError(Exception):
@@ -40,6 +56,9 @@ class ActivlinkApi:
     # -- tenancy -----------------------------------------------------------------------
     def resolve_client_key(self, requested: str | None) -> str:
         configured = self.settings.client_key
+        if not configured and self.settings.auth_mode == "passthrough":
+            # Default to the tenant the caller's own credential is pinned to.
+            configured = (unverified_claims(caller_token.get() or "").get("client_key") or None)
         if configured:
             if requested and requested.strip() != configured:
                 raise ApiError(403, "This server is pinned to a different client; clientkey cannot be overridden.")
@@ -50,6 +69,11 @@ class ActivlinkApi:
 
     # -- auth --------------------------------------------------------------------------
     async def _ensure_token(self, force: bool = False) -> str:
+        if self.settings.auth_mode == "passthrough":
+            token = caller_token.get()
+            if not token:
+                raise ApiError(401, "Missing bearer token. Obtain one from POST /auth/token and send it as Authorization: Bearer.")
+            return token
         if not force and self._token and time.monotonic() < self._token_expires_at:
             return self._token
         try:
@@ -82,7 +106,7 @@ class ActivlinkApi:
                 raise ApiError(None, "The Activlink API timed out. If this was a registration, check before retrying: it may have been recorded.") from None
             except httpx.HTTPError:
                 raise ApiError(None, "Could not reach the Activlink API.") from None
-            if response.status_code == 401 and attempt == 0:
+            if response.status_code == 401 and attempt == 0 and self.settings.auth_mode == "service":
                 continue
             break
         if response.status_code >= 400:

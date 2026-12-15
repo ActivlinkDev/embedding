@@ -275,7 +275,7 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
     PBKDF2 hash is stored, so it cannot be retrieved later. If it is lost, rotate the client.
 
     Every scope must be a name from `utils/scopes.py` or `*`; an unknown one (a typo, or a
-    retired name such as `sku:read`) is rejected with `422` rather than stored unenforceable.
+    retired name such as `sku:write`) is rejected with `422` rather than stored unenforceable.
 
     Requires the `admin:clients` scope.
     """
