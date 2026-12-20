@@ -29,6 +29,8 @@ python scripts/issue_service_client.py --client-id agent-acme --role sales-agent
 | stdio (`python -m mcp_server`) | The server's env: `ACTIVLINK_CLIENT_ID` / `ACTIVLINK_CLIENT_SECRET` | Exchanges them at `/auth/token`, caches the JWT, refreshes on 401. One agent per process. |
 | hosted HTTP (`python -m mcp_server --http`) | Each agent keeps its own | The agent gets a JWT from `POST /auth/token` and sends `Authorization: Bearer <jwt>` to the MCP server, which forwards it unchanged. The server holds no secret. |
 
+**Clients that can only send one static header (e.g. Grok):** send `Authorization: Bearer <client_id>:<client_secret>` (or `Basic base64(id:secret)`) instead of a JWT. The server swaps it for a short-lived JWT via `/auth/token`, caches that per credential until just before it expires, and forwards it, so nothing has to refresh a 45-minute token. A JWT never contains a colon, so the two forms cannot be confused. A rejected credential gets 401 without the secret echoed; an unreachable API gets 502. The trade-off: the agent's secret now passes through this server, so run it over TLS only, never log headers in front of it, and rotate the secret if the MCP host is ever compromised. Prefer sending a JWT where the client can refresh one.
+
 In HTTP mode the server rejects requests with no Bearer token (401), never validates or mints tokens itself, and defaults `clientkey` to the one in the caller's token (read unverified, only as a default; the API checks the signature and pin). Revoking or rotating a ServiceClient cuts that agent off at once, and the API's logs show which client did what. Run it behind TLS; tokens expire after `ACCESS_TOKEN_EXPIRES_MINUTES` (45 by default), so agents re-request.
 
 ## Run

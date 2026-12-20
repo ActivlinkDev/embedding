@@ -7,6 +7,7 @@ configured tenant, so a prompt-injected model cannot even ask for another one.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json as jsonlib
 import time
 from contextvars import ContextVar
@@ -17,6 +18,7 @@ import httpx
 from .config import Settings
 
 TOKEN_REFRESH_MARGIN_SECONDS = 60
+MAX_EXCHANGED = 1000
 
 # The calling agent's own Activlink JWT, set per request by the HTTP auth middleware.
 caller_token: ContextVar[str | None] = ContextVar("activlink_caller_token", default=None)
@@ -49,6 +51,38 @@ class ActivlinkApi:
         )
         self._token: str | None = None
         self._token_expires_at = 0.0
+        self._exchanged: dict[str, tuple[str, float]] = {}
+
+    async def exchange_credentials(self, client_id: str, client_secret: str) -> str:
+        """Swap an agent's ServiceClient id and secret for a short-lived JWT via POST /auth/token.
+
+        For clients (e.g. Grok) that can only send one static header. The JWT is cached per
+        credential until just before it expires, so /auth/token is not hit on every tool call. The
+        secret is only ever held as a hash key and is never logged or echoed in errors."""
+        key = hashlib.sha256(f"{client_id}\0{client_secret}".encode()).hexdigest()
+        now = time.monotonic()
+        cached = self._exchanged.get(key)
+        if cached and now < cached[1]:
+            return cached[0]
+        try:
+            response = await self._http.post("/auth/token", json={"client_id": client_id, "client_secret": client_secret})
+        except httpx.HTTPError:
+            raise ApiError(None, "Could not reach the Activlink API to authenticate.") from None
+        if response.status_code != 200:
+            raise ApiError(401 if response.status_code in (400, 401, 403, 422) else response.status_code,
+                           "Activlink API rejected the supplied client credentials.")
+        try:
+            body = response.json()
+            token = body["access_token"]
+            lifetime = float(body.get("expires_in", 0))
+        except (ValueError, KeyError, TypeError):
+            raise ApiError(response.status_code, "The Activlink API returned a malformed token response.") from None
+        if len(self._exchanged) >= MAX_EXCHANGED:
+            self._exchanged = {k: v for k, v in self._exchanged.items() if v[1] > now}
+            if len(self._exchanged) >= MAX_EXCHANGED:
+                self._exchanged.clear()
+        self._exchanged[key] = (token, now + max(lifetime - TOKEN_REFRESH_MARGIN_SECONDS, 0))
+        return token
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -131,3 +165,23 @@ def _detail(response: httpx.Response) -> str:
     return {401: "Not authenticated.", 403: "Not permitted for this client.", 404: "Not found."}.get(
         response.status_code, f"Activlink API error ({response.status_code})."
     )
+
+
+def parse_authorization(header: str) -> tuple[str, str | None]:
+    """Classify an Authorization header: ("jwt", token), ("credentials", "id:secret") or ("none", None).
+
+    A JWT never contains a colon, so `Bearer id:secret` is unambiguous; `Basic base64(id:secret)` is
+    also accepted for clients that only offer that form."""
+    scheme, _, value = (header or "").strip().partition(" ")
+    value = value.strip()
+    if not value:
+        return "none", None
+    if scheme.lower() == "bearer":
+        return ("credentials", value) if ":" in value else ("jwt", value)
+    if scheme.lower() == "basic":
+        try:
+            decoded = base64.b64decode(value, validate=True).decode()
+        except ValueError:
+            return "none", None
+        return ("credentials", decoded) if ":" in decoded else ("none", None)
+    return "none", None
