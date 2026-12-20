@@ -270,6 +270,16 @@ app.include_router(quote_router, dependencies=[Depends(require_scope("quote"))])
 # /auth/token is how a credential gets a token at all; the admin routes check admin:clients.
 app.include_router(auth_router)
 
+# -------- MCP endpoint (opt-in) --------
+# ENABLE_MCP=true serves the MCP server at /mcp from this process. Needs ACTIVLINK_API_URL and
+# MCP_ALLOWED_HOSTS (this API's public hostname). A failure here must not stop the API booting.
+try:
+    from mcp_server.mount import mount_if_enabled
+
+    mount_if_enabled(app)
+except Exception as exc:  # noqa: BLE001
+    print(f"[MCP] not mounted: {exc}")
+
 # -------- Background poller (multi-mailbox) --------
 if os.getenv("ENABLE_EMAIL_POLL", "false").lower() == "true":
     try:

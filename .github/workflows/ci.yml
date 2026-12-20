@@ -29,7 +29,7 @@ jobs:
           OPENAI_API_KEY: sk-ci-dummy-offline
         run: python -m pytest tests -q -p no:cacheprovider
 
-  # Separate job: the MCP SDK needs a newer pydantic than requirements.txt pins for the API.
+  # Separate job: checks the MCP server installs from its own minimal requirements file (the API job already installs the SDK).
   mcp-server:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -39,4 +39,4 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r mcp_server/requirements.txt pytest
-      - run: python -m pytest tests/test_mcp_server.py -q -p no:cacheprovider
+      - run: python -m pytest tests/test_mcp_server.py tests/test_mcp_mount.py -q -p no:cacheprovider
