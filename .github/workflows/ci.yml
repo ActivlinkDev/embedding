@@ -28,3 +28,15 @@ jobs:
           OTP_COOKIE_SECRET: ci-dummy-otp-cookie-secret-0123456789
           OPENAI_API_KEY: sk-ci-dummy-offline
         run: python -m pytest tests -q -p no:cacheprovider
+
+  # Separate job: the MCP SDK needs a newer pydantic than requirements.txt pins for the API.
+  mcp-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r mcp_server/requirements.txt pytest
+      - run: python -m pytest tests/test_mcp_server.py -q -p no:cacheprovider

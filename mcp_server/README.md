@@ -1,0 +1,57 @@
+# Activlink MCP server
+
+Lets an AI agent look up products and register devices through the Activlink API. It is a thin
+client of the existing API, not a second backend: every call goes through `verify_token`, scope
+checks and tenant pinning exactly as the frontend's do.
+
+## Tools
+
+| Tool | Kind | API route |
+| --- | --- | --- |
+| `lookup_client` | read | `GET /get-client` |
+| `lookup_locale` | read | `GET /locale/locale-details` |
+| `search_catalogue` | read | `GET /sku/master_search` |
+| `search_client_skus` | read | `GET /sku/quick_search` |
+| `register_devices` | **write, not idempotent** | `POST /register` |
+
+## Authentication: the existing ServiceClient security
+
+No new auth system. Every agent uses an ordinary ServiceClient credential, and the API enforces its scopes and tenant pin on every call.
+
+Issue one per client agent, pinned to its tenant. `sales-agent` now includes the new read-only `sku:read` scope, so it can search but cannot create, update or delete SKUs:
+
+```bash
+python scripts/issue_service_client.py --client-id agent-acme --role sales-agent --client-key acme_uk_live --created-by you
+```
+
+| Transport | Who holds the secret | How it authenticates |
+| --- | --- | --- |
+| stdio (`python -m mcp_server`) | The server's env: `ACTIVLINK_CLIENT_ID` / `ACTIVLINK_CLIENT_SECRET` | Exchanges them at `/auth/token`, caches the JWT, refreshes on 401. One agent per process. |
+| hosted HTTP (`python -m mcp_server --http`) | Each agent keeps its own | The agent gets a JWT from `POST /auth/token` and sends `Authorization: Bearer <jwt>` to the MCP server, which forwards it unchanged. The server holds no secret. |
+
+In HTTP mode the server rejects requests with no Bearer token (401), never validates or mints tokens itself, and defaults `clientkey` to the one in the caller's token (read unverified, only as a default; the API checks the signature and pin). Revoking or rotating a ServiceClient cuts that agent off at once, and the API's logs show which client did what. Run it behind TLS; tokens expire after `ACCESS_TOKEN_EXPIRES_MINUTES` (45 by default), so agents re-request.
+
+## Run
+
+```bash
+pip install -r mcp_server/requirements.txt   # needs pydantic>=2.12, so keep it out of the API environment
+export ACTIVLINK_API_URL=https://api.example.com
+
+# stdio (Claude Desktop, Claude Code): one credential, held by this process
+export ACTIVLINK_CLIENT_ID=agent-acme ACTIVLINK_CLIENT_SECRET=...
+export ACTIVLINK_CLIENT_KEY=acme_uk_live   # optional; when set the model cannot choose another tenant
+python -m mcp_server
+
+# hosted HTTP: streamable HTTP on 127.0.0.1:8001/mcp (MCP_HOST / MCP_PORT), stateless.
+# On a public host also set MCP_HOST=0.0.0.0, MCP_PORT=$PORT and MCP_ALLOWED_HOSTS=mcp.example.com,
+# otherwise requests for that hostname are refused with 421.
+python -m mcp_server --http
+```
+
+Claude Code: `claude mcp add activlink -- python -m mcp_server` (with the env vars set).
+
+## Safety notes
+
+- Tenancy: the API enforces the credential's pinned client; the server also refuses any `clientkey` that differs from `ACTIVLINK_CLIENT_KEY`.
+- `register_devices` validates identifiers, date and email before calling, never retries after a network error or timeout (the registration may have been recorded), and drops the QR image from the result.
+- Binds loopback by default; terminate TLS in front before exposing it. Auth is the caller's own Activlink token, checked by the API.
