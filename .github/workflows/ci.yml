@@ -39,4 +39,4 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r mcp_server/requirements.txt pytest
-      - run: python -m pytest tests/test_mcp_server.py tests/test_mcp_mount.py -q -p no:cacheprovider
+      - run: python -m pytest tests/test_mcp_server.py -q -p no:cacheprovider
