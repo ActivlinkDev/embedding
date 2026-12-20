@@ -74,24 +74,35 @@ def build_server(settings: Settings | None = None, default_auth_mode: str = "ser
     return mcp
 
 
+def build_http_app(*, streamable_http_path: str = "/mcp", server: MCPServer | None = None):
+    """The hosted HTTP app: stateless streamable HTTP behind BearerPassthrough.
+
+    Returns (asgi_app, starlette_app). The Starlette app owns the lifespan that starts the SDK's
+    session manager, so anything embedding asgi_app must run that lifespan itself."""
+    # Each caller sends its own Activlink token, so tenancy, scopes and audit are the API's.
+    # Stateless, so every request carries (and is authorised by) its own token.
+    server = server or build_server(default_auth_mode="passthrough")
+    # The SDK only accepts localhost Host headers unless told otherwise, which would 421 every
+    # request on a public hostname. Name the hosts this server is served on; bearer auth is the
+    # real gate (browsers cannot attach a bearer token cross-origin).
+    hosts = [h.strip() for h in (os.getenv("MCP_ALLOWED_HOSTS") or "").split(",") if h.strip()]
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts, *[f"{h}:*" for h in hosts]],
+        allowed_origins=[],
+    )
+    starlette_app = server.streamable_http_app(
+        stateless_http=True, transport_security=security, streamable_http_path=streamable_http_path
+    )
+    return BearerPassthrough(api=server.activlink_api, app=starlette_app), starlette_app
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if "--http" in argv:
         import uvicorn
 
-        # Each caller sends its own Activlink token, so tenancy, scopes and audit are the API's.
-        # Stateless, so every request carries (and is authorised by) its own token.
-        server = build_server(default_auth_mode="passthrough")
-        # The SDK only accepts localhost Host headers unless told otherwise, which would 421 every
-        # request on a public hostname. Name the hosts this server is served on; bearer auth is the
-        # real gate (browsers cannot attach a bearer token cross-origin).
-        hosts = [h.strip() for h in (os.getenv("MCP_ALLOWED_HOSTS") or "").split(",") if h.strip()]
-        security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts, *[f"{h}:*" for h in hosts]],
-            allowed_origins=[],
-        )
-        app = BearerPassthrough(api=server.activlink_api, app=server.streamable_http_app(stateless_http=True, transport_security=security))
+        app, _ = build_http_app()
         uvicorn.run(app, host=os.getenv("MCP_HOST", "127.0.0.1"), port=int(os.getenv("MCP_PORT", "8001")))
     else:
         build_server().run("stdio")
