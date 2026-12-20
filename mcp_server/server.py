@@ -1,13 +1,14 @@
 """Entry point: `python -m mcp_server` (stdio) or `python -m mcp_server --http` (streamable HTTP)."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
-from .api import ActivlinkApi, caller_token
+from .api import ActivlinkApi, ApiError, caller_token, parse_authorization
 from .config import Settings
 from .tools import register_tools
 
@@ -19,24 +20,45 @@ INSTRUCTIONS = (
 
 
 class BearerPassthrough:
-    """ASGI middleware for the HTTP transport: require `Authorization: Bearer <Activlink JWT>` and
-    expose it to the tools. It does not validate the token itself: the Activlink API does, on every
-    call, with the caller's own scopes and tenant pin, so nothing here can widen access."""
+    """ASGI middleware for the HTTP transport. The caller authenticates with its own Activlink
+    credential, in either form:
 
-    def __init__(self, app):
+    - `Authorization: Bearer <JWT>` from POST /auth/token: forwarded unchanged.
+    - `Authorization: Bearer <client_id>:<client_secret>` (or `Basic base64(id:secret)`): swapped
+      for a JWT via /auth/token, for clients that can only send one static header and cannot
+      refresh a 45-minute token.
+
+    Either way the Activlink API does the real checking on every call, with the caller's own scopes
+    and tenant pin, so nothing here can widen access."""
+
+    def __init__(self, app, api: ActivlinkApi | None = None):
         self.app = app
+        self.api = api
+
+    @staticmethod
+    async def _reject(send, status: int, detail: str):
+        body = json.dumps({"error": "unauthorized" if status == 401 else "upstream_error", "detail": detail}).encode()
+        headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+        if status == 401:
+            headers.append((b"www-authenticate", b"Bearer"))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
-        scheme, _, token = auth.partition(" ")
-        if scheme.lower() != "bearer" or not token.strip():
-            body = b'{"error":"unauthorized","detail":"Send an Activlink access token as Authorization: Bearer (from POST /auth/token)."}'
-            await send({"type": "http.response.start", "status": 401, "headers": [
-                (b"content-type", b"application/json"), (b"www-authenticate", b"Bearer"), (b"content-length", str(len(body)).encode())]})
-            return await send({"type": "http.response.body", "body": body})
-        reset = caller_token.set(token.strip())
+        kind, value = parse_authorization(dict(scope["headers"]).get(b"authorization", b"").decode("latin-1"))
+        if kind == "none":
+            return await self._reject(send, 401, "Send Authorization: Bearer <access token from POST /auth/token>, or Bearer <client_id>:<client_secret>.")
+        if kind == "credentials":
+            if self.api is None:
+                return await self._reject(send, 401, "Credential exchange is not enabled on this server.")
+            client_id, _, secret = value.partition(":")
+            try:
+                value = await self.api.exchange_credentials(client_id, secret)
+            except ApiError as error:
+                return await self._reject(send, 401 if error.status in (401, 403) else 502, error.message)
+        reset = caller_token.set(value)
         try:
             await self.app(scope, receive, send)
         finally:
@@ -48,6 +70,7 @@ def build_server(settings: Settings | None = None, default_auth_mode: str = "ser
     api = ActivlinkApi(settings)
     mcp = MCPServer("activlink", instructions=INSTRUCTIONS)
     register_tools(mcp, api)
+    mcp.activlink_api = api  # shared with the HTTP middleware so credential swaps reuse one client and cache
     return mcp
 
 
@@ -68,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
             allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts, *[f"{h}:*" for h in hosts]],
             allowed_origins=[],
         )
-        app = BearerPassthrough(server.streamable_http_app(stateless_http=True, transport_security=security))
+        app = BearerPassthrough(api=server.activlink_api, app=server.streamable_http_app(stateless_http=True, transport_security=security))
         uvicorn.run(app, host=os.getenv("MCP_HOST", "127.0.0.1"), port=int(os.getenv("MCP_PORT", "8001")))
     else:
         build_server().run("stdio")

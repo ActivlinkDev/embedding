@@ -276,3 +276,101 @@ def test_http_middleware_rejects_missing_bearer_and_exposes_token():
     assert "token" not in captured
     assert asyncio.run(hit([(b"authorization", b"Bearer abc.def.ghi")])) == 200
     assert captured["token"] == "abc.def.ghi" and caller_token.get() is None
+
+
+# ---- credential swap: one static header instead of a 45-minute token ----
+
+from mcp_server.api import parse_authorization  # noqa: E402
+
+
+def test_parse_authorization_forms():
+    assert parse_authorization("Bearer a.b.c") == ("jwt", "a.b.c")
+    assert parse_authorization("Bearer agent:s3cret") == ("credentials", "agent:s3cret")
+    basic = base64.b64encode(b"agent:s3cret").decode()
+    assert parse_authorization(f"Basic {basic}") == ("credentials", "agent:s3cret")
+    assert parse_authorization("Basic !!!") == ("none", None)
+    assert parse_authorization("Basic " + base64.b64encode(b"nocolon").decode()) == ("none", None)
+    assert parse_authorization("") == ("none", None)
+
+
+def swap_app(handler):
+    api = ActivlinkApi(Settings("http://api", None, None, "passthrough", None, None, 5), transport=httpx.MockTransport(handler))
+    seen = {}
+
+    async def inner(scope, receive, send):
+        seen["token"] = caller_token.get()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def hit(auth: bytes):
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await BearerPassthrough(inner, api)({"type": "http", "headers": [(b"authorization", auth)]}, None, send)
+        return sent[0]["status"], b"".join(m.get("body", b"") for m in sent[1:])
+
+    return hit, seen
+
+
+def test_credentials_are_swapped_for_a_jwt_and_cached():
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"access_token": "jwt-1", "expires_in": 2700})
+
+    hit, seen = swap_app(handler)
+    assert asyncio.run(hit(b"Bearer agent:s3cret"))[0] == 200
+    assert seen["token"] == "jwt-1" and calls == [{"client_id": "agent", "client_secret": "s3cret"}]
+
+
+def test_swap_cache_means_one_exchange_per_credential():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"access_token": "jwt-1", "expires_in": 2700})
+
+    api = ActivlinkApi(Settings("http://api", None, None, "passthrough", None, None, 5), transport=httpx.MockTransport(handler))
+
+    async def run():
+        return [await api.exchange_credentials("agent", "s3cret") for _ in range(3)] + [await api.exchange_credentials("agent", "other")]
+
+    assert asyncio.run(run()) == ["jwt-1"] * 4 and len(calls) == 2
+
+
+def test_swap_with_wrong_credentials_is_401_and_never_echoes_the_secret():
+    hit, seen = swap_app(lambda r: httpx.Response(401, json={"detail": "bad s3cret"}))
+    status, body = asyncio.run(hit(b"Bearer agent:s3cret"))
+    assert status == 401 and b"s3cret" not in body and "token" not in seen
+
+
+def test_swap_api_outage_is_502_not_a_credentials_error():
+    def handler(request):
+        raise httpx.ConnectError("down")
+
+    hit, _ = swap_app(handler)
+    assert asyncio.run(hit(b"Bearer agent:s3cret"))[0] == 502
+
+
+def test_swapped_token_reaches_the_tools_with_its_tenant_default():
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": fake_jwt(client_key="acme_uk"), "expires_in": 2700})
+        seen.append(request)
+        return httpx.Response(200, json={"status": "matched"})
+
+    api = ActivlinkApi(Settings("http://api", None, None, "passthrough", None, None, 5), transport=httpx.MockTransport(handler))
+    mcp = MCPServer("t")
+    register_tools(mcp, api)
+
+    async def run():
+        caller_token.set(await api.exchange_credentials("agent", "s3cret"))
+        return await mcp.call_tool("register_devices", {"locale": "en_GB", "devices": [DEVICE]})
+
+    assert structured(asyncio.run(run()))["ok"]
+    assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
