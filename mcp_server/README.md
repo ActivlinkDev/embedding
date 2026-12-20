@@ -42,7 +42,9 @@ export ACTIVLINK_CLIENT_ID=agent-acme ACTIVLINK_CLIENT_SECRET=...
 export ACTIVLINK_CLIENT_KEY=acme_uk_live   # optional; when set the model cannot choose another tenant
 python -m mcp_server
 
-# hosted HTTP: streamable HTTP on 127.0.0.1:8001/mcp (MCP_HOST / MCP_PORT), stateless
+# hosted HTTP: streamable HTTP on 127.0.0.1:8001/mcp (MCP_HOST / MCP_PORT), stateless.
+# On a public host also set MCP_HOST=0.0.0.0, MCP_PORT=$PORT and MCP_ALLOWED_HOSTS=mcp.example.com,
+# otherwise requests for that hostname are refused with 421.
 python -m mcp_server --http
 ```
 

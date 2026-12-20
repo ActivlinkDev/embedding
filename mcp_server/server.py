@@ -5,6 +5,7 @@ import os
 import sys
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from .api import ActivlinkApi, caller_token
 from .config import Settings
@@ -58,7 +59,16 @@ def main(argv: list[str] | None = None) -> None:
         # Each caller sends its own Activlink token, so tenancy, scopes and audit are the API's.
         # Stateless, so every request carries (and is authorised by) its own token.
         server = build_server(default_auth_mode="passthrough")
-        app = BearerPassthrough(server.streamable_http_app(stateless_http=True))
+        # The SDK only accepts localhost Host headers unless told otherwise, which would 421 every
+        # request on a public hostname. Name the hosts this server is served on; bearer auth is the
+        # real gate (browsers cannot attach a bearer token cross-origin).
+        hosts = [h.strip() for h in (os.getenv("MCP_ALLOWED_HOSTS") or "").split(",") if h.strip()]
+        security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts, *[f"{h}:*" for h in hosts]],
+            allowed_origins=[],
+        )
+        app = BearerPassthrough(server.streamable_http_app(stateless_http=True, transport_security=security))
         uvicorn.run(app, host=os.getenv("MCP_HOST", "127.0.0.1"), port=int(os.getenv("MCP_PORT", "8001")))
     else:
         build_server().run("stdio")
