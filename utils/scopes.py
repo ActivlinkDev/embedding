@@ -61,9 +61,10 @@ ROLES: dict[str, list[str]] = {
     # new credentials that outlive its own rotation.
     "frontend": [s for s in SCOPES if s not in (ADMIN_SCOPE, RAW_PAYMENT_SCOPE)],
     # A partner or AI agent selling cover for one tenant (issue with --client-key): find the
-    # product, register it, quote it, build a basket and hand the customer a checkout link.
+    # product, register it, link it to the customer, quote it, build a basket and hand the customer a
+    # checkout link. `customer` also covers OTP send/verify and customer lookup.
     # No SMS, contracts admin, portal or catalogue writes.
-    "sales-agent": ["catalog", "sku:read", "device", "quote", "basket", "payment"],
+    "sales-agent": ["catalog", "sku:read", "device", "quote", "basket", "payment", "customer"],
     # An integration that maintains one tenant's catalogue. Issue with --client-key.
     "sku-editor": ["sku", "catalog"],
 }

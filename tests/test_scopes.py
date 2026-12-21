@@ -63,3 +63,12 @@ def test_create_client_accepts_a_role_preset(monkeypatch):
 def test_sku_read_is_a_known_scope_and_part_of_the_sales_agent_role():
     assert scopes.unknown_scopes(["sku:read"]) == []
     assert "sku:read" in scopes.ROLES["sales-agent"] and "sku" not in scopes.ROLES["sales-agent"]
+
+
+def test_sales_agent_can_link_a_registration_to_a_customer_but_nothing_wider():
+    """MCP registration links devices through the customer services, so the role carries `customer`."""
+    agent = set(scopes.ROLES["sales-agent"])
+    assert "customer" in agent
+    for never in ("ops", "contract", "contract:jobs", "portal", "qr", "enrich", "email", "registration",
+                  "admin:clients", "payment:raw", "clientkey:*", "sku", "*"):
+        assert never not in agent
