@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json as jsonlib
+import re
 import time
 from contextvars import ContextVar
 from typing import Any
@@ -167,8 +168,12 @@ def _detail(response: httpx.Response) -> str:
     )
 
 
+_JWT_SHAPE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
+
+
 def parse_authorization(header: str) -> tuple[str, str | None]:
-    """Classify an Authorization header: ("jwt", token), ("credentials", "id:secret") or ("none", None).
+    """Classify an Authorization header: ("jwt", token), ("credentials", "id:secret"), ("malformed", value)
+    for a bearer that is neither a JWT nor id:secret (e.g. a bare client secret), or ("none", None).
 
     A JWT never contains a colon, so `Bearer id:secret` is unambiguous; `Basic base64(id:secret)` is
     also accepted for clients that only offer that form."""
@@ -177,7 +182,9 @@ def parse_authorization(header: str) -> tuple[str, str | None]:
     if not value:
         return "none", None
     if scheme.lower() == "bearer":
-        return ("credentials", value) if ":" in value else ("jwt", value)
+        if ":" in value:
+            return "credentials", value
+        return ("jwt", value) if _JWT_SHAPE.match(value) else ("malformed", value)
     if scheme.lower() == "basic":
         try:
             decoded = base64.b64decode(value, validate=True).decode()

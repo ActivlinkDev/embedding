@@ -15,12 +15,13 @@ from mcp_server.config import Settings  # noqa: E402
 from mcp_server.tools import register_tools  # noqa: E402
 
 DEVICE = {"make": "Apple", "model": "iPhone 15", "serial": "SN1", "purchase_date": "2026-01-02"}
-ARGS = {"locale": "en_GB", "devices": [DEVICE], "customer": {"name": "Ann", "email": "ann@example.com", "phone": "+447700900123"}}
+ARGS = {"locale": "en_GB", "devices": [DEVICE], "customer": {"name": "Ann", "email": "ann@example.com", "phone": "+447911123456"}}
 
 
 @pytest.fixture(autouse=True)
 def _gate_on(monkeypatch):
     monkeypatch.setenv("MCP_REQUIRE_CONFIRMATION", "true")
+    monkeypatch.setenv("MCP_REQUIRE_PHONE_VERIFICATION", "false")  # covered in test_mcp_otp.py
 
 
 def build():
@@ -85,7 +86,7 @@ def test_register_with_the_previewed_token_goes_through():
     lambda a: {**a, "devices": [{**DEVICE, "serial": "SN2"}]},
     lambda a: {**a, "customer": {**a["customer"], "opt_in_email": True}},
     lambda a: {**a, "locale": "fr_FR"},
-    lambda a: {**a, "customer": {**a["customer"], "phone": "+447700900999"}},
+    lambda a: {**a, "customer": {**a["customer"], "phone": "+447911123999"}},
 ])
 def test_any_change_after_the_preview_needs_a_new_preview(change):
     mcp, calls = build()
@@ -125,10 +126,10 @@ def test_registration_stores_devices_then_links_them_to_the_customer():
     out = call(mcp, "register_devices", {**ARGS, "customer": {**ARGS["customer"], "opt_in_email": True}, "confirmation_token": token})
     assert paths(calls) == ["/device-register", "/get-or-create-customer", "/pair-customer-devices"]
     assert sent(calls, "/get-or-create-customer") == {
-        "name": "Ann", "telephone": "+447700900123", "email": "ann@example.com", "clientKey": "acme_uk",
+        "name": "Ann", "telephone": "+447911123456", "email": "ann@example.com", "clientKey": "acme_uk",
         "marketingPreferences": {"email": True, "sms": False},
     }
-    assert sent(calls, "/pair-customer-devices") == {"customer_id": "C1", "device_ids": ["d1"], "phone": "+447700900123"}
+    assert sent(calls, "/pair-customer-devices") == {"customer_id": "C1", "device_ids": ["d1"], "phone": "+447911123456"}
     assert out["customer"]["linked"] is True
 
 
@@ -170,8 +171,8 @@ def test_link_failure_is_reported_and_devices_are_not_registered_twice():
 
 @pytest.mark.parametrize("customer,fragment", [
     ({"name": "Ann"}, "customer.email, customer.phone"),
-    ({"name": "Ann", "email": "ann@example.com", "phone": "07700 900123"}, "E.164"),
-    ({"name": "Ann", "email": "nope", "phone": "+447700900123"}, "email"),
+    ({"name": "Ann", "email": "ann@example.com", "phone": "07911 12"}, "valid number"),
+    ({"name": "Ann", "email": "nope", "phone": "+447911123456"}, "email"),
 ])
 def test_incomplete_customer_is_rejected_before_anything_is_stored(customer, fragment):
     mcp, calls = build()

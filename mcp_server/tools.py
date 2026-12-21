@@ -56,6 +56,22 @@ def validate_device(device: DeviceInput) -> str | None:
 E164 = re.compile(r"^\+[1-9]\d{6,14}$")
 
 
+def normalise_phone(raw: str, locale: str | None) -> str | None:
+    """E.164 for what the customer typed, using the locale's country for national numbers
+    (07725 672870 with en_GB becomes +447725672870). None if it is not a valid number."""
+    import phonenumbers
+
+    text = (raw or "").strip()
+    region = (locale or "").strip().split("_")[-1].upper() if "_" in (locale or "") else None
+    try:
+        number = phonenumbers.parse(text, None if text.startswith("+") else region)
+    except phonenumbers.NumberParseException:
+        return None
+    if not phonenumbers.is_valid_number(number):
+        return None
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+
+
 def clean_customer(customer: CustomerInput | None) -> CustomerInput | None:
     return customer if customer and (customer.name.strip() or customer.email.strip() or customer.phone.strip()) else None
 
@@ -70,7 +86,7 @@ def validate_customer(customer: CustomerInput | None) -> str | None:
     if not EMAIL.match(customer.email.strip()):
         return "customer.email is not a valid address."
     if not E164.match(customer.phone.strip()):
-        return "customer.phone must be in E.164 format, e.g. +447700900123."
+        return "customer.phone is not a valid number for this locale. Ask the user for it again, with the country code if it is not a local number."
     return None
 
 
@@ -115,7 +131,7 @@ def build_register_payload(
     return plan
 
 
-def summarise(plan: dict[str, Any], locale: str) -> dict[str, Any]:
+def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -> dict[str, Any]:
     """A plain-text summary for the user, and the details they have not given yet."""
     lines, missing = [f"Locale: {locale.strip()}"], []
     for i, device in enumerate(plan["register"]["Devices"], 1):
@@ -133,6 +149,9 @@ def summarise(plan: dict[str, Any], locale: str) -> dict[str, Any]:
     if customer:
         lines.append(f"Customer: {customer['name']}, {customer['email']}, {customer['telephone']}")
         lines.append("The devices will be linked to this customer (an existing customer with the same phone or email is reused, not changed).")
+        lines.append("Phone verified by one-time code: " + ("yes" if phone_verified else "NO"))
+        if not phone_verified and confirm.otp_required():
+            missing.append("Phone verification: call send_customer_otp, then verify_customer_otp with the code the customer receives")
         prefs = customer.get("marketingPreferences")
         lines.append("Marketing: " + (f"email {'yes' if prefs['email'] else 'no'}, SMS {'yes' if prefs['sms'] else 'no'}" if prefs else "not recorded"))
     else:
@@ -210,6 +229,9 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             if problem := validate_device(device):
                 return None, {"ok": False, "status": 422, "error": problem}
         customer = clean_customer(customer)
+        if customer and customer.phone.strip():
+            if normalised := normalise_phone(customer.phone, locale):
+                customer = customer.model_copy(update={"phone": normalised})
         if problem := validate_customer(customer):
             return None, {"ok": False, "status": 422, "error": problem}
         if not locale.strip():
@@ -243,6 +265,51 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             }
         return {"linked": True, "customer_id": customer_id, "existing_customer": found.get("existing"), "pairing": pairing.get("devices", [])}
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+    async def send_customer_otp(
+        phone: str = Field(description="The customer's mobile number exactly as they gave it, e.g. 07700 900123 or +447700900123."),
+        locale: str | None = Field(None, description="The registration locale, e.g. en_GB; used to read a national number."),
+    ) -> dict[str, Any]:
+        """Send the customer a one-time code by SMS, to confirm they own this phone before registering devices to them.
+
+        Only send to the number the customer gave you, once, and only when they are ready to receive it.
+        The code lasts 5 minutes; asking again within 30 seconds reuses it. Then ask the customer for the
+        code and call verify_customer_otp.
+        """
+        phone = normalise_phone(phone, locale_or_default(locale))
+        if not phone:
+            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale. Ask the customer to repeat it, with the country code if it is not a local number."}
+        try:
+            result = await api.request("POST", "/otp/request", json={"phone": phone, "channel": "sms"})
+        except ApiError as e:
+            return _fail(e)
+        return {"ok": True, "phone": phone, "sent_to": (result or {}).get("destination_masked"), "reused": (result or {}).get("reused"),
+                "next_step": "Ask the customer for the code they received, then call verify_customer_otp."}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    async def verify_customer_otp(
+        phone: str = Field(description="The same number the code was sent to."),
+        code: str = Field(description="The code the customer received."),
+        locale: str | None = Field(None, description="The registration locale, e.g. en_GB."),
+        clientkey: str | None = None,
+    ) -> dict[str, Any]:
+        """Check the code the customer read out. On success returns a phone_verification_token for register_devices.
+
+        Five wrong guesses use the code up; then send a new one. Never guess or invent a code.
+        """
+        phone = normalise_phone(phone, locale_or_default(locale))
+        if not phone:
+            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale."}
+        if not code.strip():
+            return {"ok": False, "status": 422, "error": "code is required."}
+        try:
+            key = api.resolve_client_key(clientkey)
+            await api.request("POST", "/otp/verify", json={"phone": phone, "code": code.strip(), "channel": "sms"})
+        except ApiError as e:
+            return _fail(e)
+        return {"ok": True, "verified": True, "phone_verification_token": confirm.issue_phone_proof(phone, key),
+                "valid_minutes": confirm.PHONE_PROOF_TTL_SECONDS // 60}
+
     @mcp.tool(annotations=read_only)
     async def preview_registration(
         locale: str = Field(description="Supported locale code, e.g. en_GB. Use lookup_locale to check."),
@@ -250,6 +317,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         source: str = Field("mcp", description="Origin of the registration."),
         customer: CustomerInput | None = None,
         clientkey: str | None = None,
+        phone_verification_token: str | None = Field(None, description="From verify_customer_otp; shows the phone as verified in the summary."),
     ) -> dict[str, Any]:
         """STEP 1 of registering. Validates the registration and returns a summary plus a confirmation_token. Writes nothing.
 
@@ -261,7 +329,9 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         payload, error = prepare(locale, devices, source, customer, clientkey)
         if error:
             return error
-        return {"ok": True, **summarise(payload, locale), "confirmation_token": confirm.issue(payload)}
+        verified = bool(payload["customer"]) and confirm.check_phone_proof(
+            phone_verification_token, payload["customer"]["telephone"], payload["register"]["clientkey"]) is None
+        return {"ok": True, **summarise(payload, locale, verified), "confirmation_token": confirm.issue(payload)}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
     async def register_devices(
@@ -271,6 +341,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         customer: CustomerInput | None = None,
         clientkey: str | None = None,
         confirmation_token: str | None = Field(None, description="From preview_registration, for exactly these arguments."),
+        phone_verification_token: str | None = Field(None, description="From verify_customer_otp; required when a customer is given."),
     ) -> dict[str, Any]:
         """STEP 2 of registering: submit it. Stores the devices, then links them to the customer.
 
@@ -282,13 +353,18 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         preview needs a new preview and a new confirmation. This writes a record and is NOT idempotent:
         calling it twice creates two registrations. Do not retry after a timeout without first checking.
         Only register what the user has asked for, and only set marketing opt-ins the customer has
-        explicitly given.
+        explicitly given. A customer's phone must first be verified by one-time code
+        (send_customer_otp, verify_customer_otp); pass the phone_verification_token.
         """
         payload, error = prepare(locale, devices, source, customer, clientkey)
         if error:
             return error
         if confirm.required() and (problem := confirm.check(confirmation_token, payload)):
             return {"ok": False, "status": 409, "error": problem}
+        if payload["customer"] and confirm.otp_required() and (
+            problem := confirm.check_phone_proof(phone_verification_token, payload["customer"]["telephone"], payload["register"]["clientkey"])
+        ):
+            return {"ok": False, "status": 403, "error": problem}
         try:
             result = await api.request("POST", "/device-register", json=payload["register"])
         except ApiError as e:

@@ -14,7 +14,7 @@ from .tools import register_tools
 
 INSTRUCTIONS = (
     "Activlink product lookup and device registration. Identify products with search_catalogue or "
-    "search_client_skus, confirm the locale with lookup_locale, then call preview_registration, show the user its summary and wait for their explicit confirmation or changes, then call register_devices once with the confirmation_token. "
+    "search_client_skus, confirm the locale with lookup_locale, if a customer is given, verify their phone with send_customer_otp and verify_customer_otp, then call preview_registration, show the user its summary and wait for their explicit confirmation or changes, then call register_devices once with the confirmation_token and phone_verification_token. "
     "Registration stores the devices and links them to the customer (name, email and phone are needed). It writes data and must not be repeated blindly."
 )
 
@@ -50,6 +50,10 @@ class BearerPassthrough:
         kind, value = parse_authorization(dict(scope["headers"]).get(b"authorization", b"").decode("latin-1"))
         if kind == "none":
             return await self._reject(send, 401, "Send Authorization: Bearer <access token from POST /auth/token>, or Bearer <client_id>:<client_secret>.")
+        if kind == "malformed":
+            # Typically `Bearer <client_secret>` on its own. Refuse here: otherwise the preview step
+            # (which makes no API call) succeeds and only the registration fails, with an opaque 401.
+            return await self._reject(send, 401, "That bearer value is not an access token. Send Authorization: Bearer <client_id>:<client_secret> (the id, a colon, then the secret), or Bearer <access token from POST /auth/token>.")
         if kind == "credentials":
             if self.api is None:
                 return await self._reject(send, 401, "Credential exchange is not enabled on this server.")
