@@ -164,6 +164,30 @@ def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -
     }
 
 
+def present_options(quote: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a quote into what a customer needs to compare: product, term, price, how it is billed.
+    Terms that could not be priced are counted, not shown. Nothing here chooses or buys anything."""
+    options, unpriced = [], 0
+    for line in quote.get("responses") or []:
+        for opt in line.get("options") or []:
+            if opt.get("status") != "ok":
+                unpriced += 1
+                continue
+            monthly = opt.get("mode") == "subscription" or "initial_price_pence" in opt
+            item = {
+                "product_id": line.get("product_id"),
+                "term_months": opt.get("poc"),
+                "price": opt.get("rounded_price"),
+                "price_pence": opt.get("rounded_price_pence"),
+                "currency": line.get("currency"),
+                "billing": "monthly" if monthly else "one-off",
+            }
+            if monthly:
+                item["first_payment"] = opt.get("initial_price")
+            options.append(item)
+    return {"options": options, "unpriced_terms": unpriced}
+
+
 def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     from mcp.types import ToolAnnotations
 
@@ -187,6 +211,41 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             return await api.request("GET", "/locale/locale-details", params={"locale": locale.strip()})
         except ApiError as e:
             return _fail(e)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    async def get_cover_options(
+        device_id: str = Field(description="A deviceId returned by register_devices (skuStatus matched or manual)."),
+        postcode: str | None = Field(None, description="The customer's postcode. Needed only if the result asks for it."),
+        device_working: bool | None = Field(None, description="false only if the customer says the device is already broken."),
+        clientkey: str | None = None,
+    ) -> dict[str, Any]:
+        """Price the insurance / warranty options for a registered device and return them to show the customer.
+
+        Quotes the device from the data held on its record (not from anything you pass), so the prices are
+        the real ones. Present every option (product, term, price, whether it is paid once or monthly) and
+        let the customer choose; never pick one for them and never describe cover the result does not state.
+        Creates a stored quote, so call it once per device, not repeatedly. If it asks for a postcode, ask
+        the customer for it and call again.
+        """
+        try:
+            key = api.resolve_client_key(clientkey)
+            # The quote service does not check who owns the device, so confirm it is this client's first
+            # (the device lookup is tenant-scoped: another tenant's device looks like an unknown id).
+            await api.request("GET", "/devices/by-id", params={"device_id": device_id.strip()})
+            body: dict[str, Any] = {"device_id": device_id.strip(), "clientKey": key}
+            if device_working is not None:
+                body["device_working"] = device_working
+            if postcode and postcode.strip():
+                body["postcode"] = postcode.strip()
+            quote = await api.request("POST", "/embedded_quote", json=body)
+        except ApiError as e:
+            return _fail(e)
+        shown = present_options(quote if isinstance(quote, dict) else {})
+        if not shown["options"]:
+            return {"ok": True, "quote_id": (quote or {}).get("quote_id"), **shown,
+                    "next_step": "No cover could be priced for this device. Tell the customer; do not invent options."}
+        return {"ok": True, "quote_id": quote.get("quote_id"), **shown,
+                "next_step": "Show the customer each option and let them choose. Do not choose or buy for them."}
 
     @mcp.tool(annotations=read_only)
     async def search_catalogue(
@@ -371,6 +430,8 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             return _fail(e)
         inserted = result.get("inserted", []) if isinstance(result, dict) else []
         out: dict[str, Any] = {"ok": True, "devices": inserted, "count": len(inserted)}
+        if any(e.get("deviceId") and e.get("skuStatus") in ("matched", "manual") for e in inserted):
+            out["next_step"] = "Offer the customer insurance options: call get_cover_options once for each stored device (deviceId) and present what it returns."
         if payload["customer"]:
             out["customer"] = await link_customer(payload["customer"], inserted)
         return out

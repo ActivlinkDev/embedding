@@ -159,6 +159,10 @@ def _detail(response: httpx.Response) -> str:
         detail = None
     if isinstance(detail, str) and detail:
         return detail
+    if isinstance(detail, dict):  # structured errors, e.g. {"code": "postcode_required", "message": "..."}
+        message = detail.get("message")
+        if isinstance(message, str) and message:
+            return f"{message} ({detail['code']})" if isinstance(detail.get("code"), str) else message
     if isinstance(detail, list):  # FastAPI 422 validation errors
         return "; ".join(
             f"{'.'.join(str(p) for p in e.get('loc', [])[1:])}: {e.get('msg')}" for e in detail if isinstance(e, dict)

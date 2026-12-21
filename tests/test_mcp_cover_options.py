@@ -1,0 +1,101 @@
+"""get_cover_options: quote a registered device through the existing services and present the options."""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+pytest.importorskip("mcp")
+
+from mcp.server.mcpserver import MCPServer  # noqa: E402
+
+from mcp_server.api import ActivlinkApi  # noqa: E402
+from mcp_server.config import Settings  # noqa: E402
+from mcp_server.tools import present_options, register_tools  # noqa: E402
+
+QUOTE = {
+    "quote_id": "Q1",
+    "responses": [{
+        "product_id": "EX1", "currency": "GBP",
+        "options": [
+            {"status": "ok", "poc": 24, "mode": "live", "rounded_price": 71.49, "rounded_price_pence": 7149},
+            {"status": "error", "poc": 60, "error": {"message": "No rating config"}},
+        ],
+    }, {
+        "product_id": "WF1", "currency": "GBP",
+        "options": [{"status": "ok", "poc": 1, "mode": "subscription", "rounded_price": 4.99, "rounded_price_pence": 499,
+                     "initial_price": 9.98, "initial_price_pence": 998}],
+    }],
+}
+
+
+def build(device_status=200, quote_response=None, quote_status=200):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        path = request.url.path
+        if path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        if path == "/devices/by-id":
+            return httpx.Response(device_status, json={"data": {"_id": "d1"}} if device_status == 200 else {"detail": "Device not found"})
+        if path == "/embedded_quote":
+            return httpx.Response(quote_status, json=quote_response if quote_response is not None else QUOTE)
+        return httpx.Response(200, json={})
+
+    api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5), transport=httpx.MockTransport(handler))
+    mcp = MCPServer("t")
+    register_tools(mcp, api)
+    return mcp, calls
+
+
+def call(mcp, args):
+    result = asyncio.run(mcp.call_tool("get_cover_options", args))
+    return getattr(result, "structured_content", None) or json.loads(result.content[0].text)
+
+
+def paths(calls):
+    return [c.url.path for c in calls if c.url.path != "/auth/token"]
+
+
+def test_options_are_flattened_for_the_customer_and_unpriced_terms_counted():
+    shown = present_options(QUOTE)
+    assert shown["unpriced_terms"] == 1
+    assert shown["options"] == [
+        {"product_id": "EX1", "term_months": 24, "price": 71.49, "price_pence": 7149, "currency": "GBP", "billing": "one-off"},
+        {"product_id": "WF1", "term_months": 1, "price": 4.99, "price_pence": 499, "currency": "GBP", "billing": "monthly", "first_payment": 9.98},
+    ]
+
+
+def test_ownership_is_checked_before_quoting_and_the_tenant_comes_from_the_server_not_the_model():
+    mcp, calls = build()
+    out = call(mcp, {"device_id": "d1", "postcode": "IV1 1HY"})
+    assert out["ok"] and out["quote_id"] == "Q1" and len(out["options"]) == 2
+    assert paths(calls) == ["/devices/by-id", "/embedded_quote"]
+    assert json.loads([c for c in calls if c.url.path == "/embedded_quote"][0].content) == {
+        "device_id": "d1", "clientKey": "acme_uk", "postcode": "IV1 1HY"}
+
+
+def test_another_tenants_device_is_never_quoted():
+    mcp, calls = build(device_status=404)
+    out = call(mcp, {"device_id": "foreign"})
+    assert out["ok"] is False and out["status"] == 404
+    assert paths(calls) == ["/devices/by-id"]
+
+
+def test_the_model_cannot_quote_under_another_tenant():
+    mcp, calls = build()
+    out = call(mcp, {"device_id": "d1", "clientkey": "rival"})
+    assert out["ok"] is False and out["status"] == 403 and not paths(calls)
+
+
+def test_postcode_required_is_explained_so_the_agent_can_ask():
+    mcp, _ = build(quote_status=422, quote_response={"detail": {"code": "postcode_required", "message": "A postcode is required to price these products."}})
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] is False and "postcode is required" in out["error"] and "postcode_required" in out["error"]
+
+
+def test_no_priced_option_says_so_instead_of_inventing_any():
+    mcp, _ = build(quote_response={"quote_id": "Q2", "responses": [{"product_id": "X", "options": [{"status": "error"}]}]})
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] and out["options"] == [] and "do not invent" in out["next_step"]

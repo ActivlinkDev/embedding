@@ -15,6 +15,7 @@ from .tools import register_tools
 INSTRUCTIONS = (
     "Activlink product lookup and device registration. Identify products with search_catalogue or "
     "search_client_skus, confirm the locale with lookup_locale, if a customer is given, verify their phone with send_customer_otp and verify_customer_otp, then call preview_registration, show the user its summary and wait for their explicit confirmation or changes, then call register_devices once with the confirmation_token and phone_verification_token. "
+    "After registering, call get_cover_options for each stored device and present every option to the customer; they choose, you never buy for them. "
     "Registration stores the devices and links them to the customer (name, email and phone are needed). It writes data and must not be repeated blindly."
 )
 
