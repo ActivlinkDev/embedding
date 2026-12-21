@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from . import confirm
 from .api import ActivlinkApi, ApiError
 
 MAX_DEVICES = 20
@@ -85,6 +86,35 @@ def build_register_payload(
     return payload
 
 
+def summarise(payload: dict[str, Any], locale: str) -> dict[str, Any]:
+    """A plain-text summary for the user, and the details they have not given yet."""
+    lines, missing = [f"Locale: {locale.strip()}"], []
+    for i, device in enumerate(payload["Devices"], 1):
+        ident, uniq = device["Identifiers"], device["Unique_Parameters"]
+        name = " ".join(x for x in (ident["make"], ident["model"]) if x) or ident["SKU"] or f"GTIN {ident['GTIN']}"
+        parts = [f"{k}: {v}" for k, v in (("GTIN", ident["GTIN"] if ident["GTIN"] not in ("", "0") else ""), ("SKU", ident["SKU"]),
+                 ("serial", uniq["serial"]), ("IMEI", uniq["imei"] or ""), ("MAC", uniq["MAC"]),
+                 ("purchased", uniq["purchase_date"]), ("price", uniq["price"] or "catalogue price"), ("your ref", uniq["client_ref"])) if v]
+        lines.append(f"Device {i}: {name}" + (f" ({', '.join(parts)})" if parts else ""))
+        if not uniq["purchase_date"]:
+            missing.append(f"Device {i}: purchase date")
+        if not (uniq["serial"] or uniq["imei"] or uniq["MAC"]):
+            missing.append(f"Device {i}: serial number (or IMEI / MAC)")
+    customer = payload.get("customer")
+    if customer:
+        lines.append("Customer: " + ", ".join(x for x in (customer["name"], customer["email"], customer["phone"]) if x))
+        lines.append(f"Marketing: email {'yes' if customer['Opt_email'] else 'no'}, SMS {'yes' if customer['Opt_SMS'] else 'no'}")
+        if not customer["email"]:
+            missing.append("Customer email")
+    else:
+        lines.append("Customer: none supplied")
+    return {
+        "summary_for_user": "\n".join(lines),
+        "missing_details": missing,
+        "next_step": "Show summary_for_user to the user and ask them to confirm or change anything. Do not call register_devices until they explicitly confirm.",
+    }
+
+
 def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     from mcp.types import ToolAnnotations
 
@@ -144,6 +174,40 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         except ApiError as e:
             return _fail(e)
 
+    def prepare(locale, devices, source, customer, clientkey):
+        """Validate and build the register payload; returns (payload, None) or (None, error dict)."""
+        for device in devices:
+            if problem := validate_device(device):
+                return None, {"ok": False, "status": 422, "error": problem}
+        if customer and customer.email.strip() and not EMAIL.match(customer.email.strip()):
+            return None, {"ok": False, "status": 422, "error": "customer.email is not a valid address."}
+        if not locale.strip():
+            return None, {"ok": False, "status": 422, "error": "locale is required."}
+        try:
+            return build_register_payload(api, locale, source or "mcp", devices, customer, clientkey), None
+        except ApiError as e:
+            return None, _fail(e)
+
+    @mcp.tool(annotations=read_only)
+    async def preview_registration(
+        locale: str = Field(description="Supported locale code, e.g. en_GB. Use lookup_locale to check."),
+        devices: list[DeviceInput] = Field(min_length=1, max_length=MAX_DEVICES),
+        source: str = Field("mcp", description="Origin of the registration."),
+        customer: CustomerInput | None = None,
+        clientkey: str | None = None,
+    ) -> dict[str, Any]:
+        """STEP 1 of registering. Validates the registration and returns a summary plus a confirmation_token. Writes nothing.
+
+        Show `summary_for_user` to the user, ask them to confirm or to change anything, and ask for any
+        `missing_details`. If they change anything, call this tool again with the corrected values. Only
+        after the user explicitly confirms, call register_devices with exactly the same arguments and
+        this confirmation_token.
+        """
+        payload, error = prepare(locale, devices, source, customer, clientkey)
+        if error:
+            return error
+        return {"ok": True, **summarise(payload, locale), "confirmation_token": confirm.issue(payload)}
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
     async def register_devices(
         locale: str = Field(description="Supported locale code, e.g. en_GB. Use lookup_locale to check."),
@@ -151,22 +215,23 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         source: str = Field("mcp", description="Origin of the registration."),
         customer: CustomerInput | None = None,
         clientkey: str | None = None,
+        confirmation_token: str | None = Field(None, description="From preview_registration, for exactly these arguments."),
     ) -> dict[str, Any]:
-        """Register one or more devices, returning the registration id, activation code and per-device status.
+        """STEP 2 of registering: submit it. Returns the registration id, activation code and per-device status.
 
-        This writes a record and is NOT idempotent: calling it twice creates two registrations. Do not
-        retry after a timeout without first checking. Only register what the user has asked for, and only
-        set marketing opt-ins the customer has explicitly given.
+        Call preview_registration first, show the user its summary, and call this only after they have
+        explicitly confirmed, with the same arguments plus the confirmation_token. Any change after the
+        preview needs a new preview and a new confirmation. This writes a record and is NOT idempotent:
+        calling it twice creates two registrations. Do not retry after a timeout without first checking.
+        Only register what the user has asked for, and only set marketing opt-ins the customer has
+        explicitly given.
         """
-        for device in devices:
-            if problem := validate_device(device):
-                return {"ok": False, "status": 422, "error": problem}
-        if customer and customer.email.strip() and not EMAIL.match(customer.email.strip()):
-            return {"ok": False, "status": 422, "error": "customer.email is not a valid address."}
-        if not locale.strip():
-            return {"ok": False, "status": 422, "error": "locale is required."}
+        payload, error = prepare(locale, devices, source, customer, clientkey)
+        if error:
+            return error
+        if confirm.required() and (problem := confirm.check(confirmation_token, payload)):
+            return {"ok": False, "status": 409, "error": problem}
         try:
-            payload = build_register_payload(api, locale, source or "mcp", devices, customer, clientkey)
             result = await api.request("POST", "/register", json=payload)
         except ApiError as e:
             return _fail(e)

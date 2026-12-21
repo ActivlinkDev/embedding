@@ -14,7 +14,7 @@ from .tools import register_tools
 
 INSTRUCTIONS = (
     "Activlink product lookup and device registration. Identify products with search_catalogue or "
-    "search_client_skus, confirm the locale with lookup_locale, then call register_devices once. "
+    "search_client_skus, confirm the locale with lookup_locale, then call preview_registration, show the user its summary and wait for their explicit confirmation or changes, then call register_devices once with the confirmation_token. "
     "Registration writes data and must not be repeated blindly."
 )
 

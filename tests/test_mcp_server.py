@@ -14,6 +14,12 @@ from mcp_server.config import ConfigError, Settings  # noqa: E402
 from mcp_server.tools import register_tools  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_confirmation(monkeypatch):
+    """These tests exercise the register call itself; the preview/confirm gate is in test_mcp_confirmation.py."""
+    monkeypatch.setenv("MCP_REQUIRE_CONFIRMATION", "false")
+
+
 def settings(client_key="acme_uk"):
     return Settings("http://api", "cid", "secret", "service", client_key, "en_GB", 5)
 

@@ -12,7 +12,8 @@ checks and tenant pinning exactly as the frontend's do.
 | `lookup_locale` | read | `GET /locale/locale-details` |
 | `search_catalogue` | read | `GET /sku/master_search` |
 | `search_client_skus` | read | `GET /sku/quick_search` |
-| `register_devices` | **write, not idempotent** | `POST /register` |
+| `preview_registration` | read-only | none: validates, returns a summary and a `confirmation_token` |
+| `register_devices` | **write, not idempotent** | `POST /register`; needs the preview's token |
 
 ## Authentication: the existing ServiceClient security
 
@@ -55,5 +56,6 @@ Claude Code: `claude mcp add activlink -- python -m mcp_server` (with the env va
 ## Safety notes
 
 - Tenancy: the API enforces the credential's pinned client; the server also refuses any `clientkey` that differs from `ACTIVLINK_CLIENT_KEY`.
+- Confirm before submit: `register_devices` is refused (409) unless it carries a `confirmation_token` from `preview_registration` for exactly the same arguments, valid for 15 minutes, so the assistant cannot skip the preview or change anything after it. The token proves a preview happened, not that the user said yes: the tool descriptions tell the model to show the summary and wait. Set `MCP_CONFIRM_SECRET` to keep tokens valid across restarts or replicas, or `MCP_REQUIRE_CONFIRMATION=false` to turn the gate off.
 - `register_devices` validates identifiers, date and email before calling, never retries after a network error or timeout (the registration may have been recorded), and drops the QR image from the result.
 - Binds loopback by default; terminate TLS in front before exposing it. Auth is the caller's own Activlink token, checked by the API.
