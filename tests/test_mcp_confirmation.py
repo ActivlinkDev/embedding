@@ -15,7 +15,7 @@ from mcp_server.config import Settings  # noqa: E402
 from mcp_server.tools import register_tools  # noqa: E402
 
 DEVICE = {"make": "Apple", "model": "iPhone 15", "serial": "SN1", "purchase_date": "2026-01-02"}
-ARGS = {"locale": "en_GB", "devices": [DEVICE], "customer": {"name": "Ann", "email": "ann@example.com"}}
+ARGS = {"locale": "en_GB", "devices": [DEVICE], "customer": {"name": "Ann", "email": "ann@example.com", "phone": "+447700900123"}}
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +30,11 @@ def build():
         calls.append(request)
         if request.url.path == "/auth/token":
             return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
-        return httpx.Response(200, json={"registration_id": "R1", "registration_qr": "AAAA"})
+        if request.url.path == "/get-or-create-customer":
+            return httpx.Response(200, json={"customerId": "C1", "existing": False})
+        if request.url.path == "/pair-customer-devices":
+            return httpx.Response(200, json={"customer_id": "C1", "devices": [{"deviceId": "d1", "status": "registered"}]})
+        return httpx.Response(200, json={"inserted": [{"deviceId": "d1", "skuStatus": "matched"}], "count": 1})
 
     api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5), transport=httpx.MockTransport(handler))
     mcp = MCPServer("t")
@@ -44,7 +48,7 @@ def call(mcp, name, args):
 
 
 def writes(calls):
-    return [c for c in calls if c.url.path == "/register"]
+    return [c for c in calls if c.url.path == "/device-register"]
 
 
 def test_preview_writes_nothing_and_returns_summary_and_token():
@@ -57,9 +61,9 @@ def test_preview_writes_nothing_and_returns_summary_and_token():
 
 def test_preview_lists_missing_details():
     mcp, _ = build()
-    out = call(mcp, "preview_registration", {"locale": "en_GB", "devices": [{"make": "Apple", "model": "X"}], "customer": {"name": "Ann"}})
+    out = call(mcp, "preview_registration", {"locale": "en_GB", "devices": [{"make": "Apple", "model": "X"}]})
     assert "Device 1: purchase date" in out["missing_details"]
-    assert "Customer email" in out["missing_details"]
+    assert any(m.startswith("Customer name, email and phone") for m in out["missing_details"])
 
 
 def test_register_without_a_token_is_refused_and_never_calls_the_api():
@@ -73,7 +77,7 @@ def test_register_with_the_previewed_token_goes_through():
     mcp, calls = build()
     token = call(mcp, "preview_registration", ARGS)["confirmation_token"]
     out = call(mcp, "register_devices", {**ARGS, "confirmation_token": token})
-    assert out["ok"] and out["registration_id"] == "R1" and "registration_qr" not in out
+    assert out["ok"] and out["customer"]["linked"] and out["customer"]["customer_id"] == "C1"
     assert len(writes(calls)) == 1
 
 
@@ -81,6 +85,7 @@ def test_register_with_the_previewed_token_goes_through():
     lambda a: {**a, "devices": [{**DEVICE, "serial": "SN2"}]},
     lambda a: {**a, "customer": {**a["customer"], "opt_in_email": True}},
     lambda a: {**a, "locale": "fr_FR"},
+    lambda a: {**a, "customer": {**a["customer"], "phone": "+447700900999"}},
 ])
 def test_any_change_after_the_preview_needs_a_new_preview(change):
     mcp, calls = build()
@@ -104,3 +109,82 @@ def test_gate_can_be_switched_off(monkeypatch):
     mcp, calls = build()
     assert call(mcp, "register_devices", ARGS)["ok"]
     assert len(writes(calls)) == 1
+
+
+def paths(calls):
+    return [c.url.path for c in calls if c.url.path != "/auth/token"]
+
+
+def sent(calls, path):
+    return json.loads([c for c in calls if c.url.path == path][0].content)
+
+
+def test_registration_stores_devices_then_links_them_to_the_customer():
+    mcp, calls = build()
+    token = call(mcp, "preview_registration", {**ARGS, "customer": {**ARGS["customer"], "opt_in_email": True}})["confirmation_token"]
+    out = call(mcp, "register_devices", {**ARGS, "customer": {**ARGS["customer"], "opt_in_email": True}, "confirmation_token": token})
+    assert paths(calls) == ["/device-register", "/get-or-create-customer", "/pair-customer-devices"]
+    assert sent(calls, "/get-or-create-customer") == {
+        "name": "Ann", "telephone": "+447700900123", "email": "ann@example.com", "clientKey": "acme_uk",
+        "marketingPreferences": {"email": True, "sms": False},
+    }
+    assert sent(calls, "/pair-customer-devices") == {"customer_id": "C1", "device_ids": ["d1"], "phone": "+447700900123"}
+    assert out["customer"]["linked"] is True
+
+
+def test_duplicates_and_errors_are_not_linked():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        return httpx.Response(200, json={"inserted": [{"deviceId": "old", "skuStatus": "duplicate record found"}, {"skuStatus": "error"}]})
+
+    calls = []
+    api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5),
+                       transport=httpx.MockTransport(lambda r: (calls.append(r), handler(r))[1]))
+    mcp = MCPServer("t")
+    register_tools(mcp, api)
+    token = call(mcp, "preview_registration", ARGS)["confirmation_token"]
+    out = call(mcp, "register_devices", {**ARGS, "confirmation_token": token})
+    assert paths(calls) == ["/device-register"]
+    assert out["customer"]["linked"] is False and len(out["devices"]) == 2
+
+
+def test_link_failure_is_reported_and_devices_are_not_registered_twice():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        if request.url.path == "/get-or-create-customer":
+            return httpx.Response(403, json={"detail": "Forbidden"})
+        return httpx.Response(200, json={"inserted": [{"deviceId": "d1", "skuStatus": "matched"}]})
+
+    calls = []
+    api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5),
+                       transport=httpx.MockTransport(lambda r: (calls.append(r), handler(r))[1]))
+    mcp = MCPServer("t")
+    register_tools(mcp, api)
+    token = call(mcp, "preview_registration", ARGS)["confirmation_token"]
+    out = call(mcp, "register_devices", {**ARGS, "confirmation_token": token})
+    assert out["ok"] and out["customer"]["linked"] is False and "Do not call register_devices again" in out["customer"]["note"]
+    assert paths(calls).count("/device-register") == 1
+
+
+@pytest.mark.parametrize("customer,fragment", [
+    ({"name": "Ann"}, "customer.email, customer.phone"),
+    ({"name": "Ann", "email": "ann@example.com", "phone": "07700 900123"}, "E.164"),
+    ({"name": "Ann", "email": "nope", "phone": "+447700900123"}, "email"),
+])
+def test_incomplete_customer_is_rejected_before_anything_is_stored(customer, fragment):
+    mcp, calls = build()
+    for tool in ("preview_registration", "register_devices"):
+        out = call(mcp, tool, {**ARGS, "customer": customer, "confirmation_token": "x"} if tool == "register_devices" else {**ARGS, "customer": customer})
+        assert out["status"] == 422 and fragment in out["error"]
+    assert not paths(calls)
+
+
+def test_no_customer_means_not_linked_and_the_preview_says_so():
+    mcp, calls = build()
+    args = {"locale": "en_GB", "devices": [DEVICE]}
+    prev = call(mcp, "preview_registration", args)
+    assert "NOT be linked" in prev["summary_for_user"]
+    out = call(mcp, "register_devices", {**args, "confirmation_token": prev["confirmation_token"]})
+    assert out["ok"] and "customer" not in out and paths(calls) == ["/device-register"]
