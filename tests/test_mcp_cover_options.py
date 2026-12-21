@@ -132,7 +132,7 @@ def test_no_offer_url_without_a_https_entry_for_this_tenant(monkeypatch, env):
 
 def test_offer_base_comes_from_the_client_record_and_beats_the_env_fallback(monkeypatch):
     monkeypatch.setenv("MCP_OFFER_BASE_URLS", json.dumps({"acme_uk": "https://old.example.io"}))
-    mcp, calls = build(client_record={"ClientKey": "acme_uk", "offerBaseUrl": "https://acme.registermyproduct.io/"})
+    mcp, calls = build(client_record={"ClientKey": "acme_uk", "redirect_base_url": "https://acme.registermyproduct.io/"})
     out = call(mcp, {"device_id": "d1"})
     assert out["offer_url"] == "https://acme.registermyproduct.io/offer?quoteId=Q1&deviceId=d1"
     lookup = [c for c in calls if c.url.path == "/get-client"][0]
@@ -141,15 +141,15 @@ def test_offer_base_comes_from_the_client_record_and_beats_the_env_fallback(monk
 
 def test_each_client_gets_its_own_offer_host(monkeypatch):
     monkeypatch.delenv("MCP_OFFER_BASE_URLS", raising=False)
-    mcp, _ = build(client_record={"offerBaseUrl": "https://acme.registermyproduct.io"})
+    mcp, _ = build(client_record={"redirect_base_url": "https://acme.registermyproduct.io"})
     assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://acme.registermyproduct.io/")
     from mcp_server import tools
     tools._OFFER_BASE_CACHE.clear()
-    mcp, _ = build(client_record={"offerBaseUrl": "https://other.example.com"})
+    mcp, _ = build(client_record={"redirect_base_url": "https://other.example.com"})
     assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://other.example.com/")
 
 
-@pytest.mark.parametrize("record,status", [({"offerBaseUrl": "http://insecure.example"}, 200), ({}, 200), ({"detail": "x"}, 500)])
+@pytest.mark.parametrize("record,status", [({"redirect_base_url": "http://insecure.example"}, 200), ({}, 200), ({"detail": "x"}, 500)])
 def test_a_bad_or_missing_record_value_falls_back_to_env_then_to_no_link(monkeypatch, record, status):
     monkeypatch.setenv("MCP_OFFER_BASE_URLS", json.dumps({"acme_uk": "https://fallback.example.io"}))
     mcp, _ = build(client_record=record, client_status=status)
@@ -165,7 +165,7 @@ def test_a_bad_or_missing_record_value_falls_back_to_env_then_to_no_link(monkeyp
 
 
 def test_the_client_record_is_looked_up_once_per_cache_window():
-    mcp, calls = build(client_record={"offerBaseUrl": "https://acme.registermyproduct.io"})
+    mcp, calls = build(client_record={"redirect_base_url": "https://acme.registermyproduct.io"})
     call(mcp, {"device_id": "d1"})
     call(mcp, {"device_id": "d1"})
     assert len([c for c in calls if c.url.path == "/get-client"]) == 1

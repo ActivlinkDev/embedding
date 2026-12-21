@@ -207,7 +207,7 @@ def _env_offer_base(clientkey: str) -> str | None:
 
 
 async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
-    """The https base URL of the tenant's offer host: the `offerBaseUrl` on its ClientKey record,
+    """The https base URL of the tenant's offer host: the `redirect_base_url` on its ClientKey record,
     else the MCP_OFFER_BASE_URLS fallback (JSON of ClientKey to base URL). Cached for a few minutes.
     The frontend decides whose data to show from the host it is reached on, so the link has to
     use that tenant's host; a missing or non-https value means no link."""
@@ -219,7 +219,7 @@ async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
     try:
         record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
         if isinstance(record, dict):
-            base = _valid_base(record.get("offerBaseUrl"))
+            base = _valid_base(record.get("redirect_base_url"))
     except ApiError:
         pass  # a failed lookup must not block the quote; fall back to the environment
     base = base or _env_offer_base(clientkey)
