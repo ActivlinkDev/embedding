@@ -24,20 +24,20 @@ def _fresh_offer_cache():
 QUOTE = {
     "quote_id": "Q1",
     "responses": [{
-        "product_id": "EX1", "currency": "GBP",
+        "product_id": "EX1", "currency": "GBP", "locale": "en_GB",
         "options": [
             {"status": "ok", "poc": 24, "mode": "live", "rounded_price": 71.49, "rounded_price_pence": 7149},
             {"status": "error", "poc": 60, "error": {"message": "No rating config"}},
         ],
     }, {
-        "product_id": "WF1", "currency": "GBP",
+        "product_id": "WF1", "currency": "GBP", "locale": "en_GB",
         "options": [{"status": "ok", "poc": 1, "mode": "subscription", "rounded_price": 4.99, "rounded_price_pence": 499,
                      "initial_price": 9.98, "initial_price_pence": 998}],
     }],
 }
 
 
-def build(device_status=200, quote_response=None, quote_status=200, client_record=None, client_status=200):
+def build(device_status=200, quote_response=None, quote_status=200, client_record=None, client_status=200, props=None, props_status=200):
     calls = []
 
     def handler(request):
@@ -49,6 +49,8 @@ def build(device_status=200, quote_response=None, quote_status=200, client_recor
             return httpx.Response(device_status, json={"data": {"_id": "d1"}} if device_status == 200 else {"detail": "Device not found"})
         if path == "/embedded_quote":
             return httpx.Response(quote_status, json=quote_response if quote_response is not None else QUOTE)
+        if path == "/props_lookup":
+            return httpx.Response(props_status, json=props if props is not None else {"data": []})
         if path == "/get-client":
             return httpx.Response(client_status, json=client_record if client_record is not None else {})
         return httpx.Response(200, json={})
@@ -81,7 +83,7 @@ def test_ownership_is_checked_before_quoting_and_the_tenant_comes_from_the_serve
     mcp, calls = build()
     out = call(mcp, {"device_id": "d1", "postcode": "IV1 1HY"})
     assert out["ok"] and out["quote_id"] == "Q1" and len(out["options"]) == 2
-    assert paths(calls) == ["/devices/by-id", "/embedded_quote", "/get-client"]
+    assert paths(calls) == ["/devices/by-id", "/embedded_quote", "/props_lookup", "/get-client"]
     assert json.loads([c for c in calls if c.url.path == "/embedded_quote"][0].content) == {
         "device_id": "d1", "clientKey": "acme_uk", "postcode": "IV1 1HY"}
 
@@ -169,3 +171,34 @@ def test_the_client_record_is_looked_up_once_per_cache_window():
     call(mcp, {"device_id": "d1"})
     call(mcp, {"device_id": "d1"})
     assert len([c for c in calls if c.url.path == "/get-client"]) == 1
+
+
+PROPS_V5 = {"data": [
+    {"Product_ID": "EX1", "Heading": "Extended Warranty", "Description": "Repairs after the guarantee ends.", "Covers_Accidental_Damage": False},
+    {"Product_ID": "WF1", "Heading": " Total Care ", "Description": "", "Benefits": {"extended_warranty_benefits": []}},
+]}
+
+
+def test_options_carry_the_customer_facing_name_and_description_from_the_cms():
+    mcp, calls = build(props=PROPS_V5)
+    out = call(mcp, {"device_id": "d1"})
+    ex1, wf1 = out["options"]
+    assert ex1["product_id"] == "EX1" and ex1["product_name"] == "Extended Warranty"
+    assert ex1["description"] == "Repairs after the guarantee ends." and ex1["covers_accidental_damage"] is False
+    assert wf1["product_name"] == "Total Care" and "description" not in wf1  # blank copy is left out
+    lookup = [c for c in calls if c.url.path == "/props_lookup"][0]
+    assert lookup.url.params["locale"] == "en_GB"
+    assert sorted(lookup.url.params.get_list("product_ids[]")) == ["EX1", "WF1"]
+
+
+def test_cms_copy_in_the_v4_attributes_shape_is_read_too():
+    mcp, _ = build(props={"data": [{"id": 1, "attributes": {"Product_ID": "EX1", "Heading": "Extended Warranty"}}]})
+    out = call(mcp, {"device_id": "d1"})
+    assert out["options"][0]["product_name"] == "Extended Warranty"
+
+
+@pytest.mark.parametrize("props,status", [({"data": []}, 200), ({"detail": "Strapi error"}, 502), ({"data": "nope"}, 200), ({}, 200)])
+def test_missing_or_failed_cms_copy_never_blocks_the_options(props, status):
+    mcp, _ = build(props=props, props_status=status)
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] and len(out["options"]) == 2 and "product_name" not in out["options"][0]

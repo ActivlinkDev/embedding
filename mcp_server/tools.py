@@ -167,7 +167,41 @@ def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -
     }
 
 
-def present_options(quote: dict[str, Any]) -> dict[str, Any]:
+def parse_product_copy(props: Any) -> dict[str, dict[str, Any]]:
+    """Customer-facing copy from the CMS props response (Strapi v4 `attributes` or v5 flat), keyed by
+    Product_ID: the same Heading / Description the offer page shows."""
+    copy: dict[str, dict[str, Any]] = {}
+    entries = props.get("data") if isinstance(props, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        item = entry["attributes"] if isinstance(entry.get("attributes"), dict) else entry
+        if not item.get("Product_ID"):
+            continue
+        found = {}
+        if isinstance(item.get("Heading"), str) and item["Heading"].strip():
+            found["product_name"] = item["Heading"].strip()
+        if isinstance(item.get("Description"), str) and item["Description"].strip():
+            found["description"] = item["Description"].strip()
+        if isinstance(item.get("Covers_Accidental_Damage"), bool):
+            found["covers_accidental_damage"] = item["Covers_Accidental_Damage"]
+        copy[item["Product_ID"]] = found
+    return copy
+
+
+async def product_copy_for(api: ActivlinkApi, locale: str | None, product_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Names and descriptions for these products in the locale, from the CMS the offer page reads
+    (`GET /props_lookup`). Best effort: any failure gives no copy and never blocks the quote."""
+    ids = [p for p in dict.fromkeys(product_ids) if p]
+    if not ids or not locale:
+        return {}
+    try:
+        return parse_product_copy(await api.request("GET", "/props_lookup", params={"locale": locale, "product_ids[]": ids}))
+    except ApiError:
+        return {}
+
+
+def present_options(quote: dict[str, Any], copy: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Flatten a quote into what a customer needs to compare: product, term, price, how it is billed.
     Terms that could not be priced are counted, not shown. Nothing here chooses or buys anything."""
     options, unpriced = [], 0
@@ -187,6 +221,7 @@ def present_options(quote: dict[str, Any]) -> dict[str, Any]:
             }
             if monthly:
                 item["first_payment"] = opt.get("initial_price")
+            item.update((copy or {}).get(line.get("product_id")) or {})
             options.append(item)
     return {"options": options, "unpriced_terms": unpriced}
 
@@ -284,7 +319,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """Price the insurance / warranty options for a registered device and return them to show the customer.
 
         Quotes the device from the data held on its record (not from anything you pass), so the prices are
-        the real ones. If it returns offer_url, give that link to the customer. Present every option (product, term, price, whether it is paid once or monthly) and
+        the real ones. Each option has a product_name and description when the product has them: show those to the customer, never the product_id code. If it returns offer_url, give that link to the customer. Present every option (product, term, price, whether it is paid once or monthly) and
         let the customer choose; never pick one for them and never describe cover the result does not state.
         Creates a stored quote, so call it once per device, not repeatedly. If it asks for a postcode, ask
         the customer for it and call again.
@@ -302,7 +337,11 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
             quote = await api.request("POST", "/embedded_quote", json=body)
         except ApiError as e:
             return _fail(e)
-        shown = present_options(quote if isinstance(quote, dict) else {})
+        quote = quote if isinstance(quote, dict) else {}
+        lines = quote.get("responses") or []
+        copy = await product_copy_for(api, next((l.get("locale") for l in lines if l.get("locale")), None),
+                                      [l.get("product_id") for l in lines])
+        shown = present_options(quote, copy)
         if not shown["options"]:
             return {"ok": True, "quote_id": (quote or {}).get("quote_id"), **shown,
                     "next_step": "No cover could be priced for this device. Tell the customer; do not invent options."}
