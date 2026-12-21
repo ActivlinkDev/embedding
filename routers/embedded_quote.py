@@ -6,7 +6,7 @@ from bson import ObjectId
 import os
 
 from utils.api_docs import error, json_response, secured
-from utils.dependencies import verify_token
+from utils.dependencies import caller_client_key, verify_token
 
 # Import the existing assignment and rating logic
 from .assign_product_by_device_id import assign_product_for_device
@@ -116,7 +116,11 @@ class EmbeddedQuoteRequest(BaseModel):
         500: error("Assignment or rating failed unexpectedly.", "Rate request error: ..."),
     }),
 )
-async def embedded_quote(payload: EmbeddedQuoteRequest, _: None = Depends(verify_token)):
+async def embedded_quote(
+    payload: EmbeddedQuoteRequest,
+    _: None = Depends(verify_token),
+    scope: Optional[str] = Depends(caller_client_key),
+):
     """
     Quote a registered device in a single call — the convenience wrapper used by embedded
     journeys.
@@ -143,7 +147,7 @@ async def embedded_quote(payload: EmbeddedQuoteRequest, _: None = Depends(verify
 
     # 1) Run product assignment for the device (this will raise HTTPException on failure)
     try:
-        assignment_result = assign_product_for_device(device_id, device_working=payload.device_working)
+        assignment_result = assign_product_for_device(device_id, device_working=payload.device_working, scope=scope)
     except HTTPException:
         # Re-raise to propagate proper status
         raise
