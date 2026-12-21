@@ -163,3 +163,9 @@ def test_otp_and_registration_use_the_same_normalised_number():
     assert PHONE in prev["summary_for_user"] and "verified by one-time code: yes" in prev["summary_for_user"]
     out = call(mcp, "register_devices", {**typed, "confirmation_token": prev["confirmation_token"], "phone_verification_token": proof})
     assert out["customer"]["linked"] is True
+
+
+def test_the_summary_does_not_show_the_locale_code_to_the_user():
+    mcp, _ = build()
+    summary = call(mcp, "preview_registration", ARGS)["summary_for_user"]
+    assert "ocale" not in summary and "en_GB" not in summary

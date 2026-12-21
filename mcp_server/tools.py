@@ -136,7 +136,7 @@ def build_register_payload(
 
 def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -> dict[str, Any]:
     """A plain-text summary for the user, and the details they have not given yet."""
-    lines, missing = [f"Locale: {locale.strip()}"], []
+    lines, missing = [], []  # the locale is an internal detail: it stays in the plan, not in what the user reads
     for i, device in enumerate(plan["register"]["Devices"], 1):
         ident, uniq = device["Identifiers"], device["Unique_Parameters"]
         name = " ".join(x for x in (ident["make"], ident["model"]) if x) or ident["SKU"] or f"GTIN {ident['GTIN']}"
