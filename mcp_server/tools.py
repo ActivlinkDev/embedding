@@ -1,6 +1,8 @@
 """MCP tool definitions: read-only lookups, plus one write (device registration)."""
 from __future__ import annotations
 
+import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Literal
@@ -188,6 +190,24 @@ def present_options(quote: dict[str, Any]) -> dict[str, Any]:
     return {"options": options, "unpriced_terms": unpriced}
 
 
+def offer_url(clientkey: str, quote_id: str | None, device_id: str) -> str | None:
+    """Link to the customer-facing offer page for a quote, on the tenant's own host.
+
+    MCP_OFFER_BASE_URLS is a JSON object of ClientKey to base URL, e.g.
+    {"AO12345": "https://ao.registermyproduct.io"}. The frontend decides whose data to show from the
+    host it is reached on, so the link must use that tenant's host. No entry, or a non-https
+    one, means no link."""
+    from urllib.parse import urlencode
+
+    try:
+        base = (json.loads(os.getenv("MCP_OFFER_BASE_URLS") or "{}") or {}).get(clientkey)
+    except (ValueError, AttributeError):
+        return None
+    if not quote_id or not isinstance(base, str) or not base.startswith("https://"):
+        return None
+    return f"{base.rstrip('/')}/offer?" + urlencode({"quoteId": quote_id, "deviceId": device_id})
+
+
 def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     from mcp.types import ToolAnnotations
 
@@ -222,7 +242,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """Price the insurance / warranty options for a registered device and return them to show the customer.
 
         Quotes the device from the data held on its record (not from anything you pass), so the prices are
-        the real ones. Present every option (product, term, price, whether it is paid once or monthly) and
+        the real ones. If it returns offer_url, give that link to the customer. Present every option (product, term, price, whether it is paid once or monthly) and
         let the customer choose; never pick one for them and never describe cover the result does not state.
         Creates a stored quote, so call it once per device, not repeatedly. If it asks for a postcode, ask
         the customer for it and call again.
@@ -244,8 +264,15 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         if not shown["options"]:
             return {"ok": True, "quote_id": (quote or {}).get("quote_id"), **shown,
                     "next_step": "No cover could be priced for this device. Tell the customer; do not invent options."}
-        return {"ok": True, "quote_id": quote.get("quote_id"), **shown,
-                "next_step": "Show the customer each option and let them choose. Do not choose or buy for them."}
+        link = offer_url(key, quote.get("quote_id"), device_id.strip())
+        result = {"ok": True, "quote_id": quote.get("quote_id"), **shown}
+        if link:
+            result["offer_url"] = link
+            result["next_step"] = ("Summarise the options for the customer and give them offer_url: they choose and "
+                                   "pay on that page. Do not choose or buy for them.")
+        else:
+            result["next_step"] = "Show the customer each option and let them choose. Do not choose or buy for them."
+        return result
 
     @mcp.tool(annotations=read_only)
     async def search_catalogue(

@@ -99,3 +99,22 @@ def test_no_priced_option_says_so_instead_of_inventing_any():
     mcp, _ = build(quote_response={"quote_id": "Q2", "responses": [{"product_id": "X", "options": [{"status": "error"}]}]})
     out = call(mcp, {"device_id": "d1"})
     assert out["ok"] and out["options"] == [] and "do not invent" in out["next_step"]
+
+
+def test_offer_url_lands_on_the_tenants_offer_page(monkeypatch):
+    monkeypatch.setenv("MCP_OFFER_BASE_URLS", json.dumps({"acme_uk": "https://ao.registermyproduct.io/"}))
+    mcp, _ = build()
+    out = call(mcp, {"device_id": "d1"})
+    assert out["offer_url"] == "https://ao.registermyproduct.io/offer?quoteId=Q1&deviceId=d1"
+    assert "offer_url" in out["next_step"]
+
+
+@pytest.mark.parametrize("env", [None, "{}", "not json", json.dumps({"acme_uk": "http://insecure.example"}), json.dumps({"other": "https://x.io"})])
+def test_no_offer_url_without_a_https_entry_for_this_tenant(monkeypatch, env):
+    if env is None:
+        monkeypatch.delenv("MCP_OFFER_BASE_URLS", raising=False)
+    else:
+        monkeypatch.setenv("MCP_OFFER_BASE_URLS", env)
+    mcp, _ = build()
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] and "offer_url" not in out and len(out["options"]) == 2
