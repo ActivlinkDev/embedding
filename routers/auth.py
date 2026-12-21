@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import require_scope
-from utils.scopes import unknown_scopes
+from utils.scopes import ROLES, unknown_scopes
 from utils.jwt_auth import (
     ACCESS_TOKEN_EXPIRES_MINUTES,
     # Scope required to manage ServiceClient credentials. The legacy static API_TOKEN holds the
@@ -141,8 +141,9 @@ def issue_token(body: TokenRequest):
 # ---------------------------------------------------------------------------
 
 class CreateClientRequest(BaseModel):
-    """A new caller credential. `client_id` and `scopes` are mandatory; `client_key` is optional
-    but omitting it grants no tenant access unless `clientkey:*` is in `scopes`."""
+    """A new caller credential. `client_id` and exactly one of `role` or `scopes` are mandatory;
+    `client_key` is optional but omitting it grants no tenant access unless the scopes include
+    `clientkey:*`."""
 
     client_id: str = Field(
         ...,
@@ -152,11 +153,22 @@ class CreateClientRequest(BaseModel):
         ),
         examples=["AO-manufacturer"],
     )
-    scopes: List[str] = Field(
-        ...,
+    role: Optional[str] = Field(
+        None,
+        description=(
+            "A preset from `utils/scopes.py` (`admin`, `frontend`, `sales-agent`, `sku-editor`), "
+            "expanded into its scopes when the credential is created. Send **either** `role` "
+            "**or** `scopes`, not both. An unknown role is rejected with `422`. The role name is "
+            "not stored: the credential keeps the expanded scopes, so later changes to the role "
+            "do not reach it."
+        ),
+        examples=["sales-agent"],
+    )
+    scopes: Optional[List[str]] = Field(
+        None,
         min_length=1,
         description=(
-            "**Mandatory, at least one entry.** Scopes granted to this caller, e.g. "
+            "At least one entry, unless `role` is given (send one or the other). Scopes granted to this caller, e.g. "
             "`['sku', 'catalog']`. Must be names from `utils/scopes.py` (or `*`); anything else "
             "is rejected with `422`. Add `clientkey:*` to reach every tenant; otherwise the "
             "caller reaches only the `client_key` below. `admin:clients` permits managing "
@@ -183,6 +195,20 @@ class CreateClientRequest(BaseModel):
             }
         }
     }
+
+
+def resolve_scopes(body: "CreateClientRequest") -> List[str]:
+    """The scope list to store: the role's preset, or the explicit list. Exactly one is required."""
+    if body.role is not None and body.scopes is not None:
+        raise HTTPException(status_code=422, detail="Send either role or scopes, not both")
+    if body.role is not None:
+        role = body.role.strip()
+        if role not in ROLES:
+            raise HTTPException(status_code=422, detail=f"Unknown role '{role}'. Roles: {', '.join(sorted(ROLES))}")
+        return list(ROLES[role])
+    if not body.scopes:
+        raise HTTPException(status_code=422, detail="Send either role or scopes")
+    return list(body.scopes)
 
 
 class CreateClientResponse(BaseModel):
@@ -274,7 +300,8 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
     The secret is generated server-side and returned **exactly once** in this response — only its
     PBKDF2 hash is stored, so it cannot be retrieved later. If it is lost, rotate the client.
 
-    Every scope must be a name from `utils/scopes.py` or `*`; an unknown one (a typo, or a
+    Grant either a `role` (a preset such as `sales-agent`, expanded to its scopes now) or an
+    explicit `scopes` list, not both. Every scope must be a name from `utils/scopes.py` or `*`; an unknown one (a typo, or a
     retired name such as `sku:write`) is rejected with `422` rather than stored unenforceable.
 
     Requires the `admin:clients` scope.
@@ -282,7 +309,8 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
     client_id = body.client_id.strip()
     if not client_id:
         raise HTTPException(status_code=422, detail="client_id must not be empty")
-    unknown = unknown_scopes(body.scopes)
+    scopes = resolve_scopes(body)
+    unknown = unknown_scopes(scopes)
     if unknown:
         raise HTTPException(status_code=422, detail=f"Unknown scope(s): {', '.join(unknown)}")
 
@@ -291,7 +319,7 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
         create_service_client(
             client_id=client_id,
             client_secret=client_secret,
-            scopes=body.scopes,
+            scopes=scopes,
             client_key=body.client_key,
             created_by=_caller_name(caller),
         )
@@ -303,7 +331,7 @@ def create_client(body: CreateClientRequest, caller: dict = Depends(require_scop
     return CreateClientResponse(
         client_id=client_id,
         client_secret=client_secret,
-        scopes=body.scopes,
+        scopes=scopes,
         client_key=body.client_key,
     )
 

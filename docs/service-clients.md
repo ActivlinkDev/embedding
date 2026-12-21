@@ -72,7 +72,7 @@ credential — there is no recovery path.
 Options:
 
 - `--client-id` — unique; a second run with the same id fails with `ServiceClient 'x' already exists`.
-- `--role` — a preset from `utils/scopes.py`: `admin`, `frontend` or `sku-editor`. See §7.
+- `--role` — a preset from `utils/scopes.py`: `admin`, `frontend`, `sales-agent` or `sku-editor`. See §7. `POST /auth/clients` takes the same presets as a `"role"` field (instead of `scopes`, not both).
 - `--scopes` — instead of `--role`, a space-separated list. Names not in `utils/scopes.py` are rejected.
 - `--client-key` — optional `ClientKey.ClientKey` this caller is scoped to; copied into the JWT's `client_key` claim.
 - `--created-by` — free text, for audit.

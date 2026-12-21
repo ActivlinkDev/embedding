@@ -12,7 +12,8 @@ checks and tenant pinning exactly as the frontend's do.
 | `lookup_locale` | read | `GET /locale/locale-details` |
 | `search_catalogue` | read | `GET /sku/master_search` |
 | `search_client_skus` | read | `GET /sku/quick_search` |
-| `register_devices` | **write, not idempotent** | `POST /register` |
+| `preview_registration` | read-only | none: validates, returns a summary and a `confirmation_token` |
+| `register_devices` | **write, not idempotent** | `POST /device-register`, then `/get-or-create-customer` and `/pair-customer-devices` when a customer is given; needs the preview's token |
 
 ## Authentication: the existing ServiceClient security
 
@@ -55,5 +56,7 @@ Claude Code: `claude mcp add activlink -- python -m mcp_server` (with the env va
 ## Safety notes
 
 - Tenancy: the API enforces the credential's pinned client; the server also refuses any `clientkey` that differs from `ACTIVLINK_CLIENT_KEY`.
-- `register_devices` validates identifiers, date and email before calling, never retries after a network error or timeout (the registration may have been recorded), and drops the QR image from the result.
+- Confirm before submit: `register_devices` is refused (409) unless it carries a `confirmation_token` from `preview_registration` for exactly the same arguments, valid for 15 minutes, so the assistant cannot skip the preview or change anything after it. The token proves a preview happened, not that the user said yes: the tool descriptions tell the model to show the summary and wait. Set `MCP_CONFIRM_SECRET` to keep tokens valid across restarts or replicas, or `MCP_REQUIRE_CONFIRMATION=false` to turn the gate off.
+- Customer link: with a customer (name, email and E.164 phone, all three), the newly stored devices are linked to the customer through the existing customer services. The `sales-agent` role includes the `customer` scope for this (note: `customer` also covers OTP send/verify and customer lookup). Credentials issued before it was added need re-issuing. Duplicates are reported, not linked. If linking fails after the devices are stored, the result says so and the model is told not to register again. The phone is not OTP-verified, so a device is only linked if unclaimed or already tied to that phone.
+- `register_devices` validates identifiers, date and email before calling, never retries after a network error or timeout (the registration may have been recorded).
 - Binds loopback by default; terminate TLS in front before exposing it. Auth is the caller's own Activlink token, checked by the API.

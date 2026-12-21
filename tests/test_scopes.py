@@ -63,3 +63,46 @@ def test_create_client_accepts_a_role_preset(monkeypatch):
 def test_sku_read_is_a_known_scope_and_part_of_the_sales_agent_role():
     assert scopes.unknown_scopes(["sku:read"]) == []
     assert "sku:read" in scopes.ROLES["sales-agent"] and "sku" not in scopes.ROLES["sales-agent"]
+
+
+def test_sales_agent_can_link_a_registration_to_a_customer_but_nothing_wider():
+    """MCP registration links devices through the customer services, so the role carries `customer`."""
+    agent = set(scopes.ROLES["sales-agent"])
+    assert "customer" in agent
+    for never in ("ops", "contract", "contract:jobs", "portal", "qr", "enrich", "email", "registration",
+                  "admin:clients", "payment:raw", "clientkey:*", "sku", "*"):
+        assert never not in agent
+
+
+def _create(monkeypatch, **fields):
+    created = []
+    monkeypatch.setattr(auth, "create_service_client", lambda **kw: created.append(kw))
+    result = auth.create_client(auth.CreateClientRequest(client_id="agent", **fields), caller={"client_id": "admin"})
+    return result, created
+
+
+def test_create_client_expands_a_role_field(monkeypatch):
+    result, created = _create(monkeypatch, role="sales-agent", client_key="AO12345")
+    assert result.scopes == scopes.ROLES["sales-agent"] and "customer" in result.scopes
+    assert created[0]["scopes"] == scopes.ROLES["sales-agent"] and created[0]["client_key"] == "AO12345"
+    assert "role" not in created[0]  # only the expanded scopes are stored
+
+
+def test_role_expansion_is_a_copy_so_it_cannot_alter_the_preset(monkeypatch):
+    result, _ = _create(monkeypatch, role="sku-editor")
+    result.scopes.append("ops")
+    assert scopes.ROLES["sku-editor"] == ["sku", "catalog"]
+
+
+@pytest.mark.parametrize("fields,fragment", [
+    ({"role": "superuser"}, "Unknown role"),
+    ({"role": "sales-agent", "scopes": ["sku"]}, "either role or scopes"),
+    ({}, "either role or scopes"),
+])
+def test_create_client_refuses_bad_role_scope_combinations_before_writing(monkeypatch, fields, fragment):
+    created = []
+    monkeypatch.setattr(auth, "create_service_client", lambda **kw: created.append(kw))
+    with pytest.raises(HTTPException) as exc:
+        auth.create_client(auth.CreateClientRequest(client_id="agent", **fields), caller={"client_id": "admin"})
+    assert exc.value.status_code == 422 and fragment in exc.value.detail
+    assert created == []

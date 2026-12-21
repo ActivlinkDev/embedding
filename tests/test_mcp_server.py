@@ -14,6 +14,12 @@ from mcp_server.config import ConfigError, Settings  # noqa: E402
 from mcp_server.tools import register_tools  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_confirmation(monkeypatch):
+    """These tests exercise the register call itself; the preview/confirm gate is in test_mcp_confirmation.py."""
+    monkeypatch.setenv("MCP_REQUIRE_CONFIRMATION", "false")
+
+
 def settings(client_key="acme_uk"):
     return Settings("http://api", "cid", "secret", "service", client_key, "en_GB", 5)
 
@@ -41,7 +47,7 @@ class Recorder:
     def __init__(self, register_response=None, token_failures=0):
         self.calls = []
         self.tokens = 0
-        self.register_response = register_response or {"status": "matched", "registration_id": "r1", "registration_qr": "BIG"}
+        self.register_response = register_response or {"inserted": [{"deviceId": "d1", "skuStatus": "matched"}], "count": 1}
         self.reject_first_register = False
 
     def __call__(self, request: httpx.Request):
@@ -49,7 +55,7 @@ class Recorder:
         if request.url.path == "/auth/token":
             self.tokens += 1
             return httpx.Response(200, json={"access_token": f"t{self.tokens}", "expires_in": 2700})
-        if request.url.path == "/register":
+        if request.url.path == "/device-register":
             if self.reject_first_register and request.headers["authorization"] == "Bearer t1":
                 return httpx.Response(401, json={"detail": "expired"})
             return httpx.Response(200, json=self.register_response)
@@ -59,13 +65,13 @@ class Recorder:
 DEVICE = {"make": "Bosch", "model": "SMS6", "purchase_date": "2025-05-01"}
 
 
-def test_register_forces_configured_clientkey_and_strips_qr():
+def test_register_forces_configured_clientkey():
     rec = Recorder()
     mcp, _ = build(rec)
     out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]}))
-    body = json.loads([c for c in rec.calls if c.url.path == "/register"][0].content)
+    body = json.loads([c for c in rec.calls if c.url.path == "/device-register"][0].content)
     assert body["clientkey"] == "acme_uk"
-    assert out["ok"] and out["registration_id"] == "r1" and "registration_qr" not in out
+    assert out["ok"] and out["devices"] == [{"deviceId": "d1", "skuStatus": "matched"}] and "customer" not in out
 
 
 def test_search_tools_use_the_sku_prefixed_routes():
@@ -82,7 +88,7 @@ def test_other_tenant_is_refused_without_calling_api():
     mcp, _ = build(rec)
     out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE], "clientkey": "rival"}))
     assert not out["ok"] and out["status"] == 403
-    assert not any(c.url.path == "/register" for c in rec.calls)
+    assert not any(c.url.path == "/device-register" for c in rec.calls)
     out = structured(call(mcp, "search_catalogue", {"q": "bosch", "clientkey": "rival"}))
     assert not out["ok"] and out["status"] == 403
 
@@ -103,7 +109,7 @@ def test_invalid_device_never_reaches_api(device):
     mcp, _ = build(rec)
     out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [device]}))
     assert not out["ok"] and out["status"] == 422
-    assert not any(c.url.path == "/register" for c in rec.calls)
+    assert not any(c.url.path == "/device-register" for c in rec.calls)
 
 
 def test_bad_customer_email_rejected():
@@ -119,7 +125,7 @@ def test_expired_token_refreshes_once_and_retries():
     mcp, _ = build(rec)
     out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]}))
     assert out["ok"] and rec.tokens == 2
-    assert len([c for c in rec.calls if c.url.path == "/register"]) == 2
+    assert len([c for c in rec.calls if c.url.path == "/device-register"]) == 2
 
 
 def test_token_is_cached_across_calls():
@@ -211,7 +217,7 @@ def test_passthrough_forwards_callers_token_and_defaults_to_its_pinned_tenant():
 
     out = structured(asyncio.run(run()))
     assert out["ok"]
-    assert [r.url.path for r in seen] == ["/register"]  # no /auth/token exchange
+    assert [r.url.path for r in seen] == ["/device-register"]  # no /auth/token exchange
     assert seen[0].headers["authorization"] == f"Bearer {token}"
     assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
 
