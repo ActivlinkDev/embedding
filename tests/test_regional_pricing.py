@@ -221,7 +221,7 @@ def quote_route(monkeypatch):
     from routers import embedded_quote as eq
     stored = {}
 
-    def assign(device_id, device_working=None):
+    def assign(device_id, device_working=None, scope=None):
         return {"Products": [{
             "product_id": "REPAIR", "currency": "GBP", "locale": "en_GB", "poc": 12,
             "category": "Washer Dryer", "age": 6, "price": 449.99, "multi_count": 1,
@@ -244,7 +244,7 @@ def quote_route(monkeypatch):
 
 def run_quote(eq, **body):
     return asyncio.run(eq.embedded_quote(
-        eq.EmbeddedQuoteRequest(device_id=str(ObjectId()), clientKey="AOPON12345", **body), None))
+        eq.EmbeddedQuoteRequest(device_id=str(ObjectId()), clientKey="AOPON12345", **body), None, None))
 
 
 @pytest.mark.parametrize("postcode,code", [(None, "postcode_required"), ("", "postcode_required"),

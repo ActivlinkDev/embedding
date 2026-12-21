@@ -5,7 +5,8 @@ from datetime import datetime
 from typing import Optional
 
 from utils.api_docs import error, json_response, secured
-from utils.dependencies import verify_token
+from utils.dependencies import caller_client_key, verify_token
+from utils.tenant import client_id_for_key
 from .product_assignment import assign_products, coerce_device_working, product_type, ProductAssignmentRequest
 from utils.mongo import require_client
 
@@ -37,6 +38,7 @@ error_log_collection = db["Error_Log_ProductAssignment"]
 
 @router.get(
     "/assign_product_for_device/{device_id}",
+    name="assign_product_for_device",
     summary="List the cover products available for a registered device",
     response_description="The inputs derived from the device and every product/term combination it qualifies for.",
     responses=secured({
@@ -106,7 +108,7 @@ error_log_collection = db["Error_Log_ProductAssignment"]
         500: error("The device document is malformed in a way this endpoint cannot recover from.", "Device document missing required fields: ..."),
     }),
 )
-def assign_product_for_device(
+def assign_product_for_device_route(
     device_id: str,
     device_working: Optional[bool] = Query(
         None,
@@ -119,6 +121,7 @@ def assign_product_for_device(
         ),
     ),
     _: None = Depends(verify_token),
+    scope: Optional[str] = Depends(caller_client_key),
 ):
     """
     Work out which cover products a **already-registered** device qualifies for.
@@ -141,6 +144,17 @@ def assign_product_for_device(
     rules. Pass `?device_working=false` to override it for a device that has broken since it
     was registered; unset in both places reads as working.
     """
+    return assign_product_for_device(device_id, device_working, scope)
+
+
+def assign_product_for_device(
+    device_id: str,
+    device_working: Optional[bool] = None,
+    scope: Optional[str] = None,
+):
+    """Assignment for a stored device. `scope` is the caller's pinned ClientKey, or None for a
+    caller allowed to act on any client; a pinned caller gets a 404 for another tenant's device,
+    exactly as for an unknown id."""
     # 1. Lookup device by ObjectId
     try:
         obj_id = ObjectId(device_id)
@@ -149,6 +163,11 @@ def assign_product_for_device(
     device = devices_collection.find_one({"_id": obj_id})
     if not device:
         raise HTTPException(status_code=404, detail="Device not found.")
+    if scope is not None:
+        # Devices record their owner as the Client_ID, not the ClientKey (see utils/tenant.py).
+        owner = client_id_for_key(scope)
+        if not owner or device.get("client") != owner:
+            raise HTTPException(status_code=404, detail="Device not found.")
 
     # 2. Extract required parameters with robust checks and logging
     try:

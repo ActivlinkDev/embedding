@@ -13,6 +13,14 @@ from mcp_server.api import ActivlinkApi  # noqa: E402
 from mcp_server.config import Settings  # noqa: E402
 from mcp_server.tools import present_options, register_tools  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _fresh_offer_cache():
+    from mcp_server import tools
+    tools._OFFER_BASE_CACHE.clear()
+    yield
+    tools._OFFER_BASE_CACHE.clear()
+
+
 QUOTE = {
     "quote_id": "Q1",
     "responses": [{
@@ -29,7 +37,7 @@ QUOTE = {
 }
 
 
-def build(device_status=200, quote_response=None, quote_status=200):
+def build(device_status=200, quote_response=None, quote_status=200, client_record=None, client_status=200):
     calls = []
 
     def handler(request):
@@ -41,6 +49,8 @@ def build(device_status=200, quote_response=None, quote_status=200):
             return httpx.Response(device_status, json={"data": {"_id": "d1"}} if device_status == 200 else {"detail": "Device not found"})
         if path == "/embedded_quote":
             return httpx.Response(quote_status, json=quote_response if quote_response is not None else QUOTE)
+        if path == "/get-client":
+            return httpx.Response(client_status, json=client_record if client_record is not None else {})
         return httpx.Response(200, json={})
 
     api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5), transport=httpx.MockTransport(handler))
@@ -71,7 +81,7 @@ def test_ownership_is_checked_before_quoting_and_the_tenant_comes_from_the_serve
     mcp, calls = build()
     out = call(mcp, {"device_id": "d1", "postcode": "IV1 1HY"})
     assert out["ok"] and out["quote_id"] == "Q1" and len(out["options"]) == 2
-    assert paths(calls) == ["/devices/by-id", "/embedded_quote"]
+    assert paths(calls) == ["/devices/by-id", "/embedded_quote", "/get-client"]
     assert json.loads([c for c in calls if c.url.path == "/embedded_quote"][0].content) == {
         "device_id": "d1", "clientKey": "acme_uk", "postcode": "IV1 1HY"}
 
@@ -118,3 +128,44 @@ def test_no_offer_url_without_a_https_entry_for_this_tenant(monkeypatch, env):
     mcp, _ = build()
     out = call(mcp, {"device_id": "d1"})
     assert out["ok"] and "offer_url" not in out and len(out["options"]) == 2
+
+
+def test_offer_base_comes_from_the_client_record_and_beats_the_env_fallback(monkeypatch):
+    monkeypatch.setenv("MCP_OFFER_BASE_URLS", json.dumps({"acme_uk": "https://old.example.io"}))
+    mcp, calls = build(client_record={"ClientKey": "acme_uk", "redirect_base_url": "https://acme.registermyproduct.io/"})
+    out = call(mcp, {"device_id": "d1"})
+    assert out["offer_url"] == "https://acme.registermyproduct.io/offer?quoteId=Q1&deviceId=d1"
+    lookup = [c for c in calls if c.url.path == "/get-client"][0]
+    assert lookup.url.params["clientkey"] == "acme_uk"  # the server-resolved tenant, not model input
+
+
+def test_each_client_gets_its_own_offer_host(monkeypatch):
+    monkeypatch.delenv("MCP_OFFER_BASE_URLS", raising=False)
+    mcp, _ = build(client_record={"redirect_base_url": "https://acme.registermyproduct.io"})
+    assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://acme.registermyproduct.io/")
+    from mcp_server import tools
+    tools._OFFER_BASE_CACHE.clear()
+    mcp, _ = build(client_record={"redirect_base_url": "https://other.example.com"})
+    assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://other.example.com/")
+
+
+@pytest.mark.parametrize("record,status", [({"redirect_base_url": "http://insecure.example"}, 200), ({}, 200), ({"detail": "x"}, 500)])
+def test_a_bad_or_missing_record_value_falls_back_to_env_then_to_no_link(monkeypatch, record, status):
+    monkeypatch.setenv("MCP_OFFER_BASE_URLS", json.dumps({"acme_uk": "https://fallback.example.io"}))
+    mcp, _ = build(client_record=record, client_status=status)
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] and out["offer_url"].startswith("https://fallback.example.io/offer?")
+
+    monkeypatch.delenv("MCP_OFFER_BASE_URLS")
+    from mcp_server import tools
+    tools._OFFER_BASE_CACHE.clear()
+    mcp, _ = build(client_record=record, client_status=status)
+    out = call(mcp, {"device_id": "d1"})
+    assert out["ok"] and "offer_url" not in out
+
+
+def test_the_client_record_is_looked_up_once_per_cache_window():
+    mcp, calls = build(client_record={"redirect_base_url": "https://acme.registermyproduct.io"})
+    call(mcp, {"device_id": "d1"})
+    call(mcp, {"device_id": "d1"})
+    assert len([c for c in calls if c.url.path == "/get-client"]) == 1

@@ -125,3 +125,65 @@ def test_unrestricted_caller_pairing_is_unchanged(monkeypatch):
     pc.pair_customer(str(ObjectId()), basket_id, scope=None)
 
     assert devices.update_one.call_args.args[0] == {"_id": ObjectId(device_id)}
+
+
+# --- GET /assign_product_for_device and POST /embedded_quote -----------------------------
+
+def _assign_devices(monkeypatch, doc):
+    from routers import assign_product_by_device_id as ap
+    collection = MagicMock()
+    collection.find_one.return_value = doc
+    monkeypatch.setattr(ap, "devices_collection", collection)
+    monkeypatch.setattr(ap, "client_id_for_key", lambda key: CLIENT_ID if key == CLIENT_KEY else None)
+    return ap
+
+
+def test_assignment_refuses_another_tenants_device(monkeypatch):
+    ap = _assign_devices(monkeypatch, {"_id": ObjectId(), "client": "OTHER"})
+
+    with pytest.raises(HTTPException) as exc:
+        ap.assign_product_for_device(str(ObjectId()), scope=CLIENT_KEY)
+    assert exc.value.status_code == 404
+
+
+def test_assignment_refuses_a_device_with_no_owner_to_a_pinned_caller(monkeypatch):
+    ap = _assign_devices(monkeypatch, {"_id": ObjectId()})
+
+    with pytest.raises(HTTPException) as exc:
+        ap.assign_product_for_device(str(ObjectId()), scope=CLIENT_KEY)
+    assert exc.value.status_code == 404
+
+
+def test_assignment_refuses_a_pinned_key_that_resolves_to_no_client(monkeypatch):
+    ap = _assign_devices(monkeypatch, {"_id": ObjectId(), "client": CLIENT_ID})
+
+    with pytest.raises(HTTPException) as exc:
+        ap.assign_product_for_device(str(ObjectId()), scope="RETIRED-KEY")
+    assert exc.value.status_code == 404
+
+
+def test_assignment_lets_the_owner_past_the_tenant_check(monkeypatch):
+    # The owner gets beyond the tenant check; this blank device then fails on its own
+    # missing fields, which is not the tenant 404.
+    ap = _assign_devices(monkeypatch, {"_id": ObjectId(), "client": CLIENT_ID})
+
+    with pytest.raises(HTTPException) as exc:
+        ap.assign_product_for_device(str(ObjectId()), scope=CLIENT_KEY)
+    assert exc.value.status_code != 404
+
+
+def test_embedded_quote_passes_the_callers_tenant_to_assignment(monkeypatch):
+    import asyncio
+    from routers import embedded_quote as eq
+    seen = {}
+
+    def assign(device_id, device_working=None, scope=None):
+        seen["scope"] = scope
+        raise HTTPException(status_code=404, detail="Device not found.")
+
+    monkeypatch.setattr(eq, "assign_product_for_device", assign)
+
+    with pytest.raises(HTTPException):
+        asyncio.run(eq.embedded_quote(
+            eq.EmbeddedQuoteRequest(device_id=str(ObjectId()), clientKey=CLIENT_KEY), None, CLIENT_KEY))
+    assert seen["scope"] == CLIENT_KEY
