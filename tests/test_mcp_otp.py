@@ -85,7 +85,7 @@ def test_register_with_a_customer_is_refused_without_verification_and_stores_not
     token = call(mcp, "preview_registration", ARGS)["confirmation_token"]
     out = call(mcp, "register_devices", {**ARGS, "confirmation_token": token})
     assert out["status"] == 403 and "not verified" in out["error"]
-    assert not paths(calls)
+    assert set(paths(calls)) <= {"/get-client"}  # only the tenant lookup; nothing is stored
 
 
 def test_preview_flags_an_unverified_phone():

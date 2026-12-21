@@ -63,3 +63,8 @@ Claude Code: `claude mcp add activlink -- python -m mcp_server` (with the env va
 - Customer link: with a customer (name, email and E.164 phone, all three), the newly stored devices are linked to the customer through the existing customer services. The `sales-agent` role includes the `customer` scope for this (note: `customer` also covers OTP send/verify and customer lookup). Credentials issued before it was added need re-issuing. Duplicates are reported, not linked. If linking fails after the devices are stored, the result says so and the model is told not to register again. The phone is not OTP-verified, so a device is only linked if unclaimed or already tied to that phone.
 - `register_devices` validates identifiers, date and email before calling, never retries after a network error or timeout (the registration may have been recorded).
 - Binds loopback by default; terminate TLS in front before exposing it. Auth is the caller's own Activlink token, checked by the API.
+
+
+### Registration source
+
+Product assignment matches a device's client and `source` exactly against that client's rules. `register_devices` therefore stores each device under the tenant's own channel `Source` (read from its ClientKey record, e.g. `POS`) unless the caller passes a `source`; with no record value it falls back to `mcp`, for which a client must have assignment rules before cover options appear.
