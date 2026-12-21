@@ -8,6 +8,7 @@ Phase 2 review fixes. Pre-change state: tag `pre-phase2-2026-12-04` at `251db09`
 - MCP: `get_cover_options` quotes a registered device (tenant-checked, priced from the stored record) and returns the insurance options to present; API error details that are objects (e.g. postcode_required) are now relayed.
 - Tenant isolation: `POST /embedded_quote` and `GET /assign_product_for_device/{device_id}` return 404 for a device owned by another client when the caller is pinned to a ClientKey, as `GET /devices/by-id` already does.
 - MCP: the offer page host is per client: an optional `redirect_base_url` on the `ClientKey` record (https only, cached 5 min), falling back to `MCP_OFFER_BASE_URLS`.
+- MCP: `preview_registration`/`register_devices` store the device under the client's own channel `Source` (from its ClientKey record) instead of "mcp", falling back to "mcp". Product assignment matches client + source exactly, so devices stored as "mcp" got no cover options (`/embedded_quote` 404).
 - F1: Lock a basket to what its checkout session charged; contracts come from that snapshot, a paid basket is closed, and an earlier open session is expired so it cannot be paid twice.
 - F3: Cancelling a contract now cancels or reduces its Stripe subscription and issues a real refund of the contract's share; a partial-refund webhook no longer cancels an arbitrary sibling contract.
 - Live-payment guard: checkout refuses a live Stripe key with 503 unless ALLOW_LIVE_PAYMENTS=true.

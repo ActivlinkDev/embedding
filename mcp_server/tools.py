@@ -191,8 +191,8 @@ def present_options(quote: dict[str, Any]) -> dict[str, Any]:
     return {"options": options, "unpriced_terms": unpriced}
 
 
-_OFFER_BASE_CACHE: dict[str, tuple[float, str | None]] = {}
-_OFFER_BASE_TTL = 300.0
+_CLIENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CLIENT_TTL = 300.0
 
 
 def _valid_base(base: Any) -> str | None:
@@ -206,25 +206,39 @@ def _env_offer_base(clientkey: str) -> str | None:
         return None
 
 
-async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
-    """The https base URL of the tenant's offer host: the `redirect_base_url` on its ClientKey record,
-    else the MCP_OFFER_BASE_URLS fallback (JSON of ClientKey to base URL). Cached for a few minutes.
-    The frontend decides whose data to show from the host it is reached on, so the link has to
-    use that tenant's host; a missing or non-https value means no link."""
+async def client_record_for(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
+    """The tenant's ClientKey record (`GET /get-client`), cached for a few minutes. A failed lookup
+    gives an empty record and is not cached, so it can never block a registration or a quote."""
     now = time.monotonic()
-    hit = _OFFER_BASE_CACHE.get(clientkey)
+    hit = _CLIENT_CACHE.get(clientkey)
     if hit and hit[0] > now:
         return hit[1]
-    base = None
     try:
         record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
-        if isinstance(record, dict):
-            base = _valid_base(record.get("redirect_base_url"))
     except ApiError:
-        pass  # a failed lookup must not block the quote; fall back to the environment
-    base = base or _env_offer_base(clientkey)
-    _OFFER_BASE_CACHE[clientkey] = (now + _OFFER_BASE_TTL, base)
-    return base
+        return {}
+    record = record if isinstance(record, dict) else {}
+    _CLIENT_CACHE[clientkey] = (now + _CLIENT_TTL, record)
+    return record
+
+
+async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
+    """The https base URL of the tenant's offer host: `redirect_base_url` on its ClientKey record,
+    else the MCP_OFFER_BASE_URLS fallback (JSON of ClientKey to base URL). The frontend decides
+    whose data to show from the host it is reached on, so the link has to use that tenant's host;
+    a missing or non-https value means no link."""
+    record = await client_record_for(api, clientkey)
+    return _valid_base(record.get("redirect_base_url")) or _env_offer_base(clientkey)
+
+
+async def channel_source_for(api: ActivlinkApi, clientkey: str) -> str:
+    """The tenant's own channel source (`Source` on its ClientKey record, e.g. POS), else "mcp".
+
+    Product assignment matches a device's client AND source exactly against the client's rules, so a
+    device stored under a source that has no rules gets no cover offers. Defaulting to the tenant's
+    configured source makes agent registrations use the rules the tenant already has."""
+    source = (await client_record_for(api, clientkey)).get("Source")
+    return source.strip() if isinstance(source, str) and source.strip() else "mcp"
 
 
 def offer_url(base: str | None, quote_id: str | None, device_id: str) -> str | None:
@@ -337,7 +351,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         except ApiError as e:
             return _fail(e)
 
-    def prepare(locale, devices, source, customer, clientkey):
+    async def prepare(locale, devices, source, customer, clientkey):
         """Validate and build the register payload; returns (payload, None) or (None, error dict)."""
         for device in devices:
             if problem := validate_device(device):
@@ -351,7 +365,8 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         if not locale.strip():
             return None, {"ok": False, "status": 422, "error": "locale is required."}
         try:
-            return build_register_payload(api, locale, source or "mcp", devices, customer, clientkey), None
+            source = (source or "").strip() or await channel_source_for(api, api.resolve_client_key(clientkey))
+            return build_register_payload(api, locale, source, devices, customer, clientkey), None
         except ApiError as e:
             return None, _fail(e)
 
@@ -428,7 +443,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     async def preview_registration(
         locale: str = Field(description="Supported locale code, e.g. en_GB. Use lookup_locale to check."),
         devices: list[DeviceInput] = Field(min_length=1, max_length=MAX_DEVICES),
-        source: str = Field("mcp", description="Origin of the registration."),
+        source: str | None = Field(None, description="Leave empty: the client's own channel source is used, which is what its cover rules are set up for."),
         customer: CustomerInput | None = None,
         clientkey: str | None = None,
         phone_verification_token: str | None = Field(None, description="From verify_customer_otp; shows the phone as verified in the summary."),
@@ -440,7 +455,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         after the user explicitly confirms, call register_devices with exactly the same arguments and
         this confirmation_token.
         """
-        payload, error = prepare(locale, devices, source, customer, clientkey)
+        payload, error = await prepare(locale, devices, source, customer, clientkey)
         if error:
             return error
         verified = bool(payload["customer"]) and confirm.check_phone_proof(
@@ -451,7 +466,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     async def register_devices(
         locale: str = Field(description="Supported locale code, e.g. en_GB. Use lookup_locale to check."),
         devices: list[DeviceInput] = Field(min_length=1, max_length=MAX_DEVICES),
-        source: str = Field("mcp", description="Origin of the registration."),
+        source: str | None = Field(None, description="Leave empty: the client's own channel source is used, which is what its cover rules are set up for."),
         customer: CustomerInput | None = None,
         clientkey: str | None = None,
         confirmation_token: str | None = Field(None, description="From preview_registration, for exactly these arguments."),
@@ -470,7 +485,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         explicitly given. A customer's phone must first be verified by one-time code
         (send_customer_otp, verify_customer_otp); pass the phone_verification_token.
         """
-        payload, error = prepare(locale, devices, source, customer, clientkey)
+        payload, error = await prepare(locale, devices, source, customer, clientkey)
         if error:
             return error
         if confirm.required() and (problem := confirm.check(confirmation_token, payload)):

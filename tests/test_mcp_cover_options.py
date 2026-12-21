@@ -16,9 +16,9 @@ from mcp_server.tools import present_options, register_tools  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fresh_offer_cache():
     from mcp_server import tools
-    tools._OFFER_BASE_CACHE.clear()
+    tools._CLIENT_CACHE.clear()
     yield
-    tools._OFFER_BASE_CACHE.clear()
+    tools._CLIENT_CACHE.clear()
 
 
 QUOTE = {
@@ -144,7 +144,7 @@ def test_each_client_gets_its_own_offer_host(monkeypatch):
     mcp, _ = build(client_record={"redirect_base_url": "https://acme.registermyproduct.io"})
     assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://acme.registermyproduct.io/")
     from mcp_server import tools
-    tools._OFFER_BASE_CACHE.clear()
+    tools._CLIENT_CACHE.clear()
     mcp, _ = build(client_record={"redirect_base_url": "https://other.example.com"})
     assert call(mcp, {"device_id": "d1"})["offer_url"].startswith("https://other.example.com/")
 
@@ -158,7 +158,7 @@ def test_a_bad_or_missing_record_value_falls_back_to_env_then_to_no_link(monkeyp
 
     monkeypatch.delenv("MCP_OFFER_BASE_URLS")
     from mcp_server import tools
-    tools._OFFER_BASE_CACHE.clear()
+    tools._CLIENT_CACHE.clear()
     mcp, _ = build(client_record=record, client_status=status)
     out = call(mcp, {"device_id": "d1"})
     assert out["ok"] and "offer_url" not in out
