@@ -297,6 +297,8 @@ def test_parse_authorization_forms():
     assert parse_authorization("Basic !!!") == ("none", None)
     assert parse_authorization("Basic " + base64.b64encode(b"nocolon").decode()) == ("none", None)
     assert parse_authorization("") == ("none", None)
+    # A bare client secret is neither: it must not be forwarded to the API as if it were a JWT.
+    assert parse_authorization("Bearer s3cretWithNoColon_-")[0] == "malformed"
 
 
 def swap_app(handler):
@@ -380,3 +382,17 @@ def test_swapped_token_reaches_the_tools_with_its_tenant_default():
 
     assert structured(asyncio.run(run()))["ok"]
     assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
+
+
+def test_a_bare_secret_is_refused_up_front_with_the_right_format_and_never_forwarded():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"access_token": "jwt-1", "expires_in": 2700})
+
+    hit, seen = swap_app(handler)
+    status, body = asyncio.run(hit(b"Bearer Xk3_not-a-jwt-just-the-secret"))
+    assert status == 401 and b"client_id>:<client_secret" in body
+    assert b"Xk3_not-a-jwt" not in body  # the value is never echoed back
+    assert calls == [] and "token" not in seen

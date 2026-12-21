@@ -50,6 +50,10 @@ class BearerPassthrough:
         kind, value = parse_authorization(dict(scope["headers"]).get(b"authorization", b"").decode("latin-1"))
         if kind == "none":
             return await self._reject(send, 401, "Send Authorization: Bearer <access token from POST /auth/token>, or Bearer <client_id>:<client_secret>.")
+        if kind == "malformed":
+            # Typically `Bearer <client_secret>` on its own. Refuse here: otherwise the preview step
+            # (which makes no API call) succeeds and only the registration fails, with an opaque 401.
+            return await self._reject(send, 401, "That bearer value is not an access token. Send Authorization: Bearer <client_id>:<client_secret> (the id, a colon, then the secret), or Bearer <access token from POST /auth/token>.")
         if kind == "credentials":
             if self.api is None:
                 return await self._reject(send, 401, "Credential exchange is not enabled on this server.")
