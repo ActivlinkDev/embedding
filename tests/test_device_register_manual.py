@@ -276,3 +276,12 @@ def test_a_malformed_order_or_start_date_fails_only_that_device(monkeypatch, fie
     result, devices = _register(monkeypatch, **{field: "03/05/2025"})
     assert result["inserted"][0]["skuStatus"] == "error"
     devices.insert_one.assert_not_called()
+
+
+def test_delivery_pending_is_stored_unless_a_delivery_date_came_with_it(monkeypatch):
+    _, devices = _register(monkeypatch, delivery_pending=True)
+    assert devices.insert_one.call_args.args[0]["registrationParameters"]["deliveryPending"] is True
+    _, devices = _register(monkeypatch, delivery_pending=True, delivery_date="2025-05-03")
+    assert devices.insert_one.call_args.args[0]["registrationParameters"]["deliveryPending"] is False
+    _, devices = _register(monkeypatch)
+    assert devices.insert_one.call_args.args[0]["registrationParameters"]["deliveryPending"] is False

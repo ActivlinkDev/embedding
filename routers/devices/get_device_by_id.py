@@ -143,7 +143,9 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
     dates are recalculated from the resulting start date. A start date that was supplied
     explicitly at registration is never moved: only `deliveryDate` is recorded.
 
-    Quotes already generated and contracts already sold are not changed. A cover quote cached for
+    Contracts that were paid for while the device was registered as `delivery_pending` are held
+    in `PENDING_ACTIVATION`; this call activates them (their term starts now) and lists them in
+    `contracts_activated`. Quotes already generated and active contracts are not changed. A cover quote cached for
     the device's landing page is discarded, so the next "Get cover" prices from the new start date.
 
     **Tenant-scoped**: a caller pinned to a ClientKey can only update that client's devices.
@@ -172,6 +174,7 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
     warranty = manufacturer_warranty(start, identifiers.get("gteeParts"), identifiers.get("gteeLabour"))
     update = {
         "registrationParameters.deliveryDate": delivered.isoformat(),
+        "registrationParameters.deliveryPending": False,
         "manufacturerWarranty": warranty,
         "deliveryDateUpdatedAt": datetime.utcnow().isoformat() + "Z",
     }
@@ -187,8 +190,12 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
     )
     if not result.matched_count:
         raise HTTPException(status_code=404, detail="Device not found")
+    # Cover that was paid for while the device awaited delivery starts now.
+    from routers.contract.contract_service import release_for_delivery
+    activated = release_for_delivery(str(doc["_id"]))
     return {
         "device_id": str(doc["_id"]),
+        "contracts_activated": activated,
         "delivery_date": delivered.isoformat(),
         "warranty_start_date": start,
         "warranty_start_changed": changed,

@@ -132,6 +132,16 @@ class UniqueParametersModel(BaseModel):
         ),
         examples=["2025-05-03"],
     )
+    delivery_pending: Optional[bool] = Field(
+        False,
+        description=(
+            "`true` when the product has not been delivered yet. Cover bought for this device is "
+            "paid for but stays `PENDING_ACTIVATION` until the retailer records the delivery with "
+            "`PATCH /devices/delivery-date`, which activates it. Ignored when `delivery_date` is "
+            "given. Omitted or `false`: cover activates on payment, as before."
+        ),
+        examples=[True],
+    )
     price: Optional[float] = Field(
         0,
         description=(
@@ -540,6 +550,7 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
         registration_parameters = {
             "purchaseDate": unique.purchase_date or "",
             "deliveryDate": unique.delivery_date or "",
+            "deliveryPending": bool(unique.delivery_pending) and not unique.delivery_date,
             # Cover runs from here, not from the purchase date: see utils.warranty. A defaulted
             # value is flagged so it follows the delivery date if one is added later.
             "warrantyStartDate": unique.warranty_start_date or warranty_start_date(
