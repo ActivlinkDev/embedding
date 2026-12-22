@@ -4,6 +4,7 @@ from typing import Optional, List, Any
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
 from utils.cloud_id import new_cloud_id
+from utils.warranty import manufacturer_warranty
 from routers.sku.catalog_dependencies import catalog
 from routers.sku.category_validation import validate_category
 from utils.category_tree import loaded as taxonomy_loaded
@@ -592,6 +593,11 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
             "identifiers": identifiers,
             "uniqueParameters": unique_parameters,
             "registrationParameters": registration_parameters,
+            # Manufacturer parts / labour warranty expiry, each purchase date + its length.
+            # Null where the purchase date or the length is unknown.
+            "manufacturerWarranty": manufacturer_warranty(
+                registration_parameters["purchaseDate"],
+                identifiers.get("gteeParts"), identifiers.get("gteeLabour")),
             "customSkuId": customsku_id,
             "masterSkuId": mastersku_id,
             "skuStatus": matched_status,
