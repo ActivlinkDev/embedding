@@ -6,6 +6,7 @@ the product is and what was registered: it never carries the customer, their pho
 the price paid, or the receipt. A cloud id that does not exist, or belongs to another client, is
 an identical 404.
 """
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -114,6 +115,11 @@ class DeviceCoverRequest(DevicePageRequest):
 COVER_QUOTE_REUSE = timedelta(hours=12)
 
 
+def _postcode_key(value) -> Optional[str]:
+    # Case and spacing are not different places.
+    return re.sub(r'\s+', '', value).upper() if isinstance(value, str) and value.strip() else None
+
+
 @router.post('/device-page/cover', summary='Quote cover for a device from its landing page')
 async def device_page_cover(body: DeviceCoverRequest, _: None = Depends(verify_token)):
     """Generate (or reuse) a cover quote for the device, so the "Get cover" button can open the
@@ -136,9 +142,15 @@ async def device_page_cover(body: DeviceCoverRequest, _: None = Depends(verify_t
 
     # One quote per device per window: repeated clicks (or a refresh) reuse it rather than
     # storing a new quote each time.
+    # A quote is only reusable by the ClientKey it was stored under (the offer page fetches it
+    # by exact ClientKey, and one Client_ID owns several), and a regional quote only for the
+    # postcode it was priced for. No postcode in the request means "whatever was priced".
+    postcode = _postcode_key(body.postcode)
     existing = doc.get('coverQuote') or {}
     created = existing.get('createdAt')
-    if existing.get('quoteId') and isinstance(created, datetime) and datetime.utcnow() - created < COVER_QUOTE_REUSE:
+    if (existing.get('quoteId') and existing.get('clientKey') == body.clientkey
+            and isinstance(created, datetime) and datetime.utcnow() - created < COVER_QUOTE_REUSE
+            and not (postcode and existing.get('postcode') and postcode != existing['postcode'])):
         return {'quote_id': existing['quoteId'], 'device_id': device_id, 'reused': True}
 
     try:
@@ -156,5 +168,6 @@ async def device_page_cover(body: DeviceCoverRequest, _: None = Depends(verify_t
         raise HTTPException(404, {'code': 'no_cover', 'message': 'No cover is available for this device.'})
     devices_collection.update_one(
         {'_id': doc['_id'], 'client': client_id},
-        {'$set': {'coverQuote': {'quoteId': quote['quote_id'], 'createdAt': datetime.utcnow()}}})
+        {'$set': {'coverQuote': {'quoteId': quote['quote_id'], 'createdAt': datetime.utcnow(),
+                         'clientKey': body.clientkey, 'postcode': postcode}}})
     return {'quote_id': quote['quote_id'], 'device_id': device_id}
