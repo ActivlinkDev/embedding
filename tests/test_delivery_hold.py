@@ -95,3 +95,22 @@ def test_held_cover_starts_on_the_warranty_start_date_not_the_day_of_the_update(
     contracts.find_one_and_update.side_effect = [{"_id": ObjectId(), "reference": "ACT-2", "status": "PENDING_ACTIVATION"}, None]
     svc.release_for_delivery(str(DEVICE), "garbage")
     assert contracts.update_one.call_args[0][1]["$set"]["start_date"].year >= 2026
+
+
+def test_a_delivery_update_that_lands_during_the_hold_still_releases_the_contract(monkeypatch):
+    contracts, activated = _device(monkeypatch, {})
+    # First look: still awaiting. Second look, after the hold is written: already delivered.
+    devices = MagicMock()
+    devices.find_one.side_effect = [
+        {"_id": DEVICE, "registrationParameters": {"deliveryPending": True}},
+        {"_id": DEVICE, "registrationParameters": {"deliveryPending": False, "deliveryDate": "2025-05-04",
+                                                   "purchaseDate": "2025-05-01"}},
+        {"_id": DEVICE, "registrationParameters": {"deliveryPending": False, "deliveryDate": "2025-05-04",
+                                                   "purchaseDate": "2025-05-01"}},
+    ]
+    monkeypatch.setattr(svc, "devices_collection", devices)
+    held = {"_id": ObjectId(), "reference": "ACT-1", "term_months": 12}
+    contracts.find_one_and_update.side_effect = [held, None]
+    doc = {"_id": held["_id"], "device_id": str(DEVICE), "term_months": 12}
+    assert svc.activate_unless_awaiting_delivery(doc, 12) is True
+    assert activated == [held]

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from bson import ObjectId
 from bson.errors import InvalidId
 from utils.mongo import require_client
+from utils.warranty import warranty_start_date
 
 
 def _add_months(dt: datetime, months: int) -> datetime:
@@ -387,6 +388,14 @@ def activate_unless_awaiting_delivery(doc: dict, term_months: int) -> bool:
             {"$set": {"awaiting_delivery": True, "updated_at": _now()},
              "$push": {"events": _event("AWAITING_DELIVERY")}})
         doc["awaiting_delivery"] = True
+        # The delivery update may have landed between the check above and the hold: it would
+        # have found nothing to release. Look again, and release it ourselves if so.
+        if not _awaiting_delivery(doc):
+            device = devices_collection.find_one({"_id": ObjectId(str(doc["device_id"]))},
+                                                 {"registrationParameters": 1}) or {}
+            release_for_delivery(str(doc["device_id"]),
+                                 warranty_start_date(device.get("registrationParameters")))
+            return True
         return False
     activate(doc, term_months)
     return True
