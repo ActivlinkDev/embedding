@@ -61,6 +61,15 @@ def ensure_catalog_indexes() -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"[STARTUP] service request index setup skipped: {exc}")
 
+    # Device landing pages look devices up by cloudId. Partial, so devices registered before the
+    # field existed (no cloudId) do not collide with each other.
+    try:
+        database["Devices"].create_index(
+            "cloudId", unique=True, name="uniq_device_cloud_id",
+            partialFilterExpression={"cloudId": {"$type": "string"}})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[STARTUP] device cloudId index skipped: {exc}")
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -131,6 +140,7 @@ ROUTER_SCOPES = {
     "get_qr": "qr", "list_qr_collection": "qr",
     "portal": "portal",
     "registration_overview": "registration",
+    "device_page": "registration",
     "email_ingest": "email",
     "sms": "ops", "qa": "ops",
 }
@@ -228,6 +238,7 @@ ROUTERS = {
     "locales": "routers.locales",
     "otp": "routers.otp",
     "registration_overview": "routers.registration_overview",
+    "device_page": "routers.device_page",
 
     # service / repairs
     "fault_catalogue": "routers.faults.catalogue",

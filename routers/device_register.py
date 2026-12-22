@@ -594,7 +594,9 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
             "customSkuId": customsku_id,
             "masterSkuId": mastersku_id,
             "skuStatus": matched_status,
-            "registeredAt": datetime.utcnow().isoformat() + "Z"
+            "registeredAt": datetime.utcnow().isoformat() + "Z",
+            # Public, unguessable id for the device's landing page (/d/<cloudId>).
+            "cloudId": new_cloud_id(),
         }
 
         result = devices_collection.insert_one(device_doc)
@@ -602,6 +604,7 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
 
         inserted.append({
             "deviceId": device_doc["_id"],
+            "cloudId": device_doc["cloudId"],
             "skuStatus": matched_status
         })
 
