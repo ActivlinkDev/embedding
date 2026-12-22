@@ -85,3 +85,98 @@ def test_numeric_identifiers_are_kept(monkeypatch):
     _setup(monkeypatch, doc)
     device = dp.device_page(dp.DevicePageRequest(cloud_id=CID, clientkey="AO12345"))["device"]
     assert device["imei"] == "356938035643809" and device["serial"] == "12345"
+
+
+import asyncio
+
+
+def _cover(monkeypatch, doc, quote=None, exc=None):
+    devices = _setup(monkeypatch, doc)
+    calls = []
+
+    async def fake(payload, _, scope=None):
+        calls.append((payload, scope))
+        if exc:
+            raise exc
+        return quote
+
+    monkeypatch.setattr(dp, "embedded_quote", fake)
+    return devices, calls
+
+
+def _priced():
+    return {"quote_id": "q1", "responses": [{"options": [{"status": "ok"}]}]}
+
+
+def test_cover_quotes_from_the_stored_device_scoped_to_the_tenant(monkeypatch):
+    doc = _doc()
+    devices, calls = _cover(monkeypatch, doc, _priced())
+    result = asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert result == {"quote_id": "q1", "device_id": str(doc["_id"])}
+    payload, scope = calls[0]
+    assert payload.device_id == str(doc["_id"]) and scope == "AO12345"
+    assert devices.update_one.call_args.args[0] == {"_id": doc["_id"], "client": "AO"}
+
+
+def test_cover_reuses_a_recent_quote(monkeypatch):
+    from datetime import datetime
+    doc = _doc()
+    doc["coverQuote"] = {"quoteId": "old", "createdAt": datetime.utcnow(), "clientKey": "AO12345", "postcode": "IV11HY"}
+    _, calls = _cover(monkeypatch, doc, _priced())
+    result = asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert result["quote_id"] == "old" and not calls
+
+
+def test_cover_with_nothing_assigned_is_no_cover(monkeypatch):
+    _cover(monkeypatch, _doc(), exc=HTTPException(404, "No products assigned for device"))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert exc.value.status_code == 404 and exc.value.detail["code"] == "no_cover"
+
+
+def test_cover_with_nothing_priced_is_no_cover(monkeypatch):
+    devices, _ = _cover(monkeypatch, _doc(), {"quote_id": "q", "responses": [{"options": [{"status": "error"}]}]})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert exc.value.detail["code"] == "no_cover"
+    devices.update_one.assert_not_called()
+
+
+def test_cover_postcode_errors_pass_through(monkeypatch):
+    err = HTTPException(422, {"code": "postcode_required", "message": "x"})
+    _cover(monkeypatch, _doc(), exc=err)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert exc.value.status_code == 422
+
+
+def test_cover_for_another_tenants_id_is_a_404(monkeypatch):
+    _, calls = _cover(monkeypatch, None, _priced())
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert exc.value.status_code == 404 and not calls
+
+
+def _with_cached(monkeypatch, **cache):
+    from datetime import datetime
+    doc = _doc()
+    doc["coverQuote"] = {"quoteId": "old", "createdAt": datetime.utcnow(), "clientKey": "AO12345", "postcode": "IV11HY", **cache}
+    return _cover(monkeypatch, doc, _priced())
+
+
+def test_cover_not_reused_for_a_different_postcode(monkeypatch):
+    _, calls = _with_cached(monkeypatch)
+    result = asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345", postcode="EH1 1AA")))
+    assert result["quote_id"] == "q1" and calls
+
+
+def test_cover_reused_for_the_same_postcode_however_typed(monkeypatch):
+    _, calls = _with_cached(monkeypatch)
+    result = asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345", postcode="iv1 1hy")))
+    assert result["quote_id"] == "old" and not calls
+
+
+def test_cover_not_reused_across_client_keys(monkeypatch):
+    _, calls = _with_cached(monkeypatch, clientKey="AOPON12345")
+    result = asyncio.run(dp.device_page_cover(dp.DeviceCoverRequest(cloud_id=CID, clientkey="AO12345")))
+    assert result["quote_id"] == "q1" and calls
