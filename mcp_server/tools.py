@@ -40,8 +40,51 @@ class CustomerInput(BaseModel):
     opt_in_sms: bool | None = Field(None, description="Only true if the customer explicitly consented.")
 
 
-def _fail(error: ApiError) -> dict[str, Any]:
-    return {"ok": False, "status": error.status, "error": error.message}
+CLIENTKEY_HELP = "Leave empty. The connector is already tied to one client; only set it if told to."
+
+# (output name, ClientKey record field): the only parts of a client's record an agent may see.
+PUBLIC_CLIENT_FIELDS = (
+    ("name", "Client_Name"), ("website", "Home"), ("support_url", "Support"), ("contact_url", "Contact"),
+    ("supported_locales", "Supported_Locale"),
+)
+
+
+def customer_message(status: int | None) -> str:
+    """What is safe to say to the end customer about a failure. `error` is for the agent and may be
+    technical; the customer is never shown status codes, scopes, ids or internal names."""
+    if status is None or status >= 500:
+        return "Our system isn't responding right now. Please try again in a few minutes."
+    if status in (401, 403):
+        return "I'm not able to do that for you at the moment."
+    if status == 404:
+        return "I couldn't find that."
+    if status == 429:
+        return "There have been too many attempts. Please wait a little and try again."
+    if status == 409:
+        return "Let me check those details with you again before I go ahead."
+    return "Some of the details need correcting. Let's go through them again."
+
+
+UNSURE_WRITE_MESSAGE = ("I'm not sure whether that went through, so please don't repeat it yet. "
+                        "Let me check first, and I'll let you know.")
+
+
+def _fail(error: ApiError, write: bool = False) -> dict[str, Any]:
+    """A failure from the API. For a write, a timeout or server error may have come after the record was
+    stored, so the customer is told to wait for a check rather than to try again."""
+    message = customer_message(error.status)
+    if write and (error.status is None or error.status >= 500):
+        message = UNSURE_WRITE_MESSAGE
+    return {"ok": False, "status": error.status, "error": error.message, "customer_message": message}
+
+
+def _local(status: int, error: str, say: str | None = None) -> dict[str, Any]:
+    """A failure found before any API call (bad input, missing proof)."""
+    return {"ok": False, "status": status, "error": error, "customer_message": say or customer_message(status)}
+
+
+PHONE_INVALID_SAY = "That doesn't look like a valid mobile number. Could you check it, including the country code?"
+PHONE_UNVERIFIED_SAY = "I need to confirm your mobile number with a one-off code before I can register this."
 
 
 def validate_device(device: DeviceInput) -> str | None:
@@ -134,37 +177,100 @@ def build_register_payload(
     return plan
 
 
+def _friendly_date(iso: str) -> str:
+    try:
+        d = datetime.strptime(iso, "%Y-%m-%d")
+        return f"{d.day} {d:%B %Y}"
+    except ValueError:
+        return iso
+
+
 def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -> dict[str, Any]:
-    """A plain-text summary for the user, and the details they have not given yet."""
-    lines, missing = [], []  # the locale is an internal detail: it stays in the plan, not in what the user reads
+    """A plain-language summary the customer reads and confirms, the questions still to ask them,
+    and the steps the agent must take first. Internal values (locale, ids, tokens) stay out of it."""
+    lines, missing, steps = [], [], []
     for i, device in enumerate(plan["register"]["Devices"], 1):
         ident, uniq = device["Identifiers"], device["Unique_Parameters"]
         name = " ".join(x for x in (ident["make"], ident["model"]) if x) or ident["SKU"] or f"GTIN {ident['GTIN']}"
-        parts = [f"{k}: {v}" for k, v in (("GTIN", ident["GTIN"] if ident["GTIN"] not in ("", "0") else ""), ("SKU", ident["SKU"]),
-                 ("serial", uniq["serial"]), ("IMEI", uniq["imei"] or ""), ("MAC", uniq["MAC"]),
-                 ("purchased", uniq["purchase_date"]), ("price", uniq["price"] or "catalogue price"), ("your ref", uniq["client_ref"])) if v]
-        lines.append(f"Device {i}: {name}" + (f" ({', '.join(parts)})" if parts else ""))
+        parts = [f"{k} {v}" for k, v in (("GTIN", ident["GTIN"] if ident["GTIN"] not in ("", "0") else ""), ("SKU", ident["SKU"]),
+                 ("serial number", uniq["serial"]), ("IMEI", uniq["imei"] or ""), ("MAC address", uniq["MAC"]),
+                 ("bought on", _friendly_date(uniq["purchase_date"]) if uniq["purchase_date"] else ""),
+                 ("price", uniq["price"] or ""), ("your reference", uniq["client_ref"])) if v]
+        lines.append(f"Product {i}: {name}" + (f" ({', '.join(parts)})" if parts else ""))
         if not uniq["purchase_date"]:
-            missing.append(f"Device {i}: purchase date")
+            missing.append(f"Product {i}: the date you bought it")
         if not (uniq["serial"] or uniq["imei"] or uniq["MAC"]):
-            missing.append(f"Device {i}: serial number (or IMEI / MAC)")
+            missing.append(f"Product {i}: the serial number (or IMEI / MAC address)")
     customer = plan["customer"]
     if customer:
-        lines.append(f"Customer: {customer['name']}, {customer['email']}, {customer['telephone']}")
-        lines.append("The devices will be linked to this customer (an existing customer with the same phone or email is reused, not changed).")
-        lines.append("Phone verified by one-time code: " + ("yes" if phone_verified else "NO"))
-        if not phone_verified and confirm.otp_required():
-            missing.append("Phone verification: call send_customer_otp, then verify_customer_otp with the code the customer receives")
+        lines.append(f"Your details: {customer['name']}, {customer['email']}, {customer['telephone']}")
+        lines.append("The product will be registered to you. If you have registered with us before using the same mobile or email, we'll use that account without changing it.")
+        if phone_verified:
+            lines.append("Your mobile number is confirmed.")
+        else:
+            lines.append("We'll text you a one-off code to confirm your mobile number before registering.")
+            if confirm.otp_required():
+                steps.append("Confirm the customer's mobile: call send_customer_otp, ask them for the code they receive, then call verify_customer_otp.")
         prefs = customer.get("marketingPreferences")
-        lines.append("Marketing: " + (f"email {'yes' if prefs['email'] else 'no'}, SMS {'yes' if prefs['sms'] else 'no'}" if prefs else "not recorded"))
+        if prefs:
+            lines.append(f"Marketing messages: email {'yes' if prefs['email'] else 'no'}, text {'yes' if prefs['sms'] else 'no'}")
     else:
-        lines.append("Customer: none, so the devices will NOT be linked to a customer.")
-        missing.append("Customer name, email and phone (needed to link the registration to a customer)")
+        lines.append("These details won't be linked to you, as no contact details were given.")
+        missing.append("Your name, email address and mobile number (needed to link the registration to you)")
     return {
         "summary_for_user": "\n".join(lines),
         "missing_details": missing,
-        "next_step": "Show summary_for_user to the user and ask them to confirm or change anything. Do not call register_devices until they explicitly confirm.",
+        "before_registering": steps,
+        "next_step": "Show summary_for_user to the customer in your own friendly words and ask them to confirm or change anything. Do not call register_devices until they clearly say yes.",
     }
+
+
+def device_url(base: str | None, cloud_id: Any) -> str | None:
+    """The customer's own page for a registered device: `<tenant host>/d/<cloudId>`. The cloud id is the
+    device's public, unguessable id; no link without it or without an https host for the tenant."""
+    from urllib.parse import quote
+
+    if not _valid_base(base) or not isinstance(cloud_id, str) or not cloud_id.strip():
+        return None
+    return f"{base.strip().rstrip('/')}/d/{quote(cloud_id.strip(), safe='')}"
+
+
+async def with_device_urls(api: ActivlinkApi, clientkey: str, inserted: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace each stored device's `cloudId` with a ready `device_url` (when the tenant has a host)."""
+    if not any(isinstance(e, dict) and e.get("cloudId") for e in inserted):
+        return inserted
+    base = await offer_base_for(api, clientkey)
+    out = []
+    for e in inserted:
+        e = dict(e)
+        url = device_url(base, e.pop("cloudId", None))
+        if url:
+            e["device_url"] = url
+        out.append(e)
+    return out
+
+
+def registration_outcome(inserted: list[dict[str, Any]], customer: dict[str, Any] | None) -> str:
+    """One plain sentence or two for the customer: what was registered, and whether it is linked to them."""
+    stored = sum(1 for e in inserted if e.get("deviceId") and e.get("skuStatus") in ("matched", "manual"))
+    existing = sum(1 for e in inserted if e.get("skuStatus") == "duplicate record found")
+    failed = len(inserted) - stored - existing
+    parts = []
+    if stored:
+        parts.append("Your product is now registered." if stored == 1 else f"Your {stored} products are now registered.")
+    if existing:
+        parts.append("That product was already registered, so nothing was changed.")
+    if failed > 0:
+        parts.append("I couldn't register everything. Please check the details and try again later.")
+    if customer is not None:
+        parts.append("It's linked to your details." if customer.get("linked") else
+                     ("" if not stored else "It's registered, but I couldn't link it to your details just yet."))
+    urls = [e["device_url"] for e in inserted if e.get("device_url")]
+    if urls:
+        parts.append(f"Here's your product's page: {urls[0]}" if len(urls) == 1
+                     else "Here are your product pages: " + ", ".join(urls))
+        parts.append("It has your product's details, plus support, claims and cover options.")
+    return " ".join(p for p in parts if p) or "Nothing was registered."
 
 
 def parse_product_copy(props: Any) -> dict[str, dict[str, Any]]:
@@ -201,6 +307,23 @@ async def product_copy_for(api: ActivlinkApi, locale: str | None, product_ids: l
         return {}
 
 
+_SYMBOLS = {"GBP": "£", "EUR": "€", "USD": "$"}
+
+
+def price_text(item: dict[str, Any]) -> str:
+    """The price as a customer would read it: "£48.99 one-off", "£4.49 a month (first payment £9.98)"."""
+    cur = item.get("currency") or ""
+    sym = _SYMBOLS.get(cur, f"{cur} " if cur else "")
+    price = item.get("price")
+    if price is None:
+        return ""
+    if item.get("billing") == "monthly":
+        first = item.get("first_payment")
+        extra = f" (first payment {sym}{first:.2f})" if isinstance(first, (int, float)) else ""
+        return f"{sym}{price:.2f} a month{extra}"
+    return f"{sym}{price:.2f} one-off"
+
+
 def present_options(quote: dict[str, Any], copy: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Flatten a quote into what a customer needs to compare: product, term, price, how it is billed.
     Terms that could not be priced are counted, not shown. Nothing here chooses or buys anything."""
@@ -221,6 +344,7 @@ def present_options(quote: dict[str, Any], copy: dict[str, dict[str, Any]] | Non
             }
             if monthly:
                 item["first_payment"] = opt.get("initial_price")
+            item["price_text"] = price_text(item)
             item.update((copy or {}).get(line.get("product_id")) or {})
             options.append(item)
     return {"options": options, "unpriced_terms": unpriced}
@@ -241,20 +365,25 @@ def _env_offer_base(clientkey: str) -> str | None:
         return None
 
 
-async def client_record_for(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
-    """The tenant's ClientKey record (`GET /get-client`), cached for a few minutes. A failed lookup
-    gives an empty record and is not cached, so it can never block a registration or a quote."""
+async def fetch_client_record(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
+    """The tenant's ClientKey record (`GET /get-client`), cached for a few minutes. Raises ApiError."""
     now = time.monotonic()
     hit = _CLIENT_CACHE.get(clientkey)
     if hit and hit[0] > now:
         return hit[1]
-    try:
-        record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
-    except ApiError:
-        return {}
+    record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
     record = record if isinstance(record, dict) else {}
     _CLIENT_CACHE[clientkey] = (now + _CLIENT_TTL, record)
     return record
+
+
+async def client_record_for(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
+    """Best effort: a failed lookup gives an empty record and is not cached, so it can never block a
+    registration or a quote."""
+    try:
+        return await fetch_client_record(api, clientkey)
+    except ApiError:
+        return {}
 
 
 async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
@@ -294,12 +423,18 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         return (locale or "").strip() or api.settings.default_locale
 
     @mcp.tool(annotations=read_only)
-    async def lookup_client(clientkey: str | None = None) -> dict[str, Any]:
-        """Look up the client (tenant) record: Client_ID, name, channel source and branding."""
+    async def lookup_client(clientkey: str | None = Field(None, description=CLIENTKEY_HELP)) -> dict[str, Any]:
+        """Who you are speaking for: the retailer or manufacturer's name, website and support links.
+
+        Use it to speak on that brand's behalf. Only these public fields are returned; the rest of the
+        client record (logos, styling, settings) is deliberately left out."""
         try:
-            return await api.request("GET", "/get-client", params={"clientkey": api.resolve_client_key(clientkey)})
+            record = await fetch_client_record(api, api.resolve_client_key(clientkey))
         except ApiError as e:
             return _fail(e)
+        if not record:
+            return _local(404, "No client record found.")
+        return {"ok": True, **{out: record[src] for out, src in PUBLIC_CLIENT_FIELDS if isinstance(record.get(src), (str, list)) and record.get(src)}}
 
     @mcp.tool(annotations=read_only)
     async def lookup_locale(locale: str) -> dict[str, Any]:
@@ -314,7 +449,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         device_id: str = Field(description="A deviceId returned by register_devices (skuStatus matched or manual)."),
         postcode: str | None = Field(None, description="The customer's postcode. Needed only if the result asks for it."),
         device_working: bool | None = Field(None, description="false only if the customer says the device is already broken."),
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
         """Price the insurance / warranty options for a registered device and return them to show the customer.
 
@@ -361,7 +496,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         field: Literal["any", "gtin", "make", "model"] = "any",
         locale: str | None = None,
         limit: int = Field(10, ge=1, le=50),
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
         """Search the master product catalogue by GTIN, make or model, to identify a product before registering it."""
         params = {"q": q, "field": field, "limit": limit}
@@ -378,7 +513,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         q: str = Field(description="At least 2 characters."),
         locale: str | None = None,
         limit: int = Field(20, ge=1, le=100),
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
         """Search this client's own SKUs by SKU code, make, model, GTIN or category."""
         params = {"q": q, "limit": limit}
@@ -394,15 +529,15 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """Validate and build the register payload; returns (payload, None) or (None, error dict)."""
         for device in devices:
             if problem := validate_device(device):
-                return None, {"ok": False, "status": 422, "error": problem}
+                return None, _local(422, problem)
         customer = clean_customer(customer)
         if customer and customer.phone.strip():
             if normalised := normalise_phone(customer.phone, locale):
                 customer = customer.model_copy(update={"phone": normalised})
         if problem := validate_customer(customer):
-            return None, {"ok": False, "status": 422, "error": problem}
+            return None, _local(422, problem)
         if not locale.strip():
-            return None, {"ok": False, "status": 422, "error": "locale is required."}
+            return None, _local(422, "locale is required.")
         try:
             source = (source or "").strip() or await channel_source_for(api, api.resolve_client_key(clientkey))
             return build_register_payload(api, locale, source, devices, customer, clientkey), None
@@ -446,7 +581,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """
         phone = normalise_phone(phone, locale_or_default(locale))
         if not phone:
-            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale. Ask the customer to repeat it, with the country code if it is not a local number."}
+            return _local(422, "That is not a valid phone number for this locale. Ask the customer to repeat it, with the country code if it is not a local number.", PHONE_INVALID_SAY)
         try:
             result = await api.request("POST", "/otp/request", json={"phone": phone, "channel": "sms"})
         except ApiError as e:
@@ -459,7 +594,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         phone: str = Field(description="The same number the code was sent to."),
         code: str = Field(description="The code the customer received."),
         locale: str | None = Field(None, description="The registration locale, e.g. en_GB."),
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
         """Check the code the customer read out. On success returns a phone_verification_token for register_devices.
 
@@ -467,9 +602,9 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """
         phone = normalise_phone(phone, locale_or_default(locale))
         if not phone:
-            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale."}
+            return _local(422, "That is not a valid phone number for this locale.", PHONE_INVALID_SAY)
         if not code.strip():
-            return {"ok": False, "status": 422, "error": "code is required."}
+            return _local(422, "code is required.", "I need the code from the text message. Could you read it to me?")
         try:
             key = api.resolve_client_key(clientkey)
             await api.request("POST", "/otp/verify", json={"phone": phone, "code": code.strip(), "channel": "sms"})
@@ -484,7 +619,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         devices: list[DeviceInput] = Field(min_length=1, max_length=MAX_DEVICES),
         source: str | None = Field(None, description="Leave empty: the client's own channel source is used, which is what its cover rules are set up for."),
         customer: CustomerInput | None = None,
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
         phone_verification_token: str | None = Field(None, description="From verify_customer_otp; shows the phone as verified in the summary."),
     ) -> dict[str, Any]:
         """STEP 1 of registering. Validates the registration and returns a summary plus a confirmation_token. Writes nothing.
@@ -507,7 +642,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         devices: list[DeviceInput] = Field(min_length=1, max_length=MAX_DEVICES),
         source: str | None = Field(None, description="Leave empty: the client's own channel source is used, which is what its cover rules are set up for."),
         customer: CustomerInput | None = None,
-        clientkey: str | None = None,
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
         confirmation_token: str | None = Field(None, description="From preview_registration, for exactly these arguments."),
         phone_verification_token: str | None = Field(None, description="From verify_customer_otp; required when a customer is given."),
     ) -> dict[str, Any]:
@@ -528,19 +663,23 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         if error:
             return error
         if confirm.required() and (problem := confirm.check(confirmation_token, payload)):
-            return {"ok": False, "status": 409, "error": problem}
+            return _local(409, problem)
         if payload["customer"] and confirm.otp_required() and (
             problem := confirm.check_phone_proof(phone_verification_token, payload["customer"]["telephone"], payload["register"]["clientkey"])
         ):
-            return {"ok": False, "status": 403, "error": problem}
+            return _local(403, problem, PHONE_UNVERIFIED_SAY)
         try:
             result = await api.request("POST", "/device-register", json=payload["register"])
         except ApiError as e:
-            return _fail(e)
+            return _fail(e, write=True)
         inserted = result.get("inserted", []) if isinstance(result, dict) else []
+        inserted = await with_device_urls(api, payload["register"]["clientkey"], inserted)
         out: dict[str, Any] = {"ok": True, "devices": inserted, "count": len(inserted)}
         if any(e.get("deviceId") and e.get("skuStatus") in ("matched", "manual") for e in inserted):
             out["next_step"] = "Offer the customer insurance options: call get_cover_options once for each stored device (deviceId) and present what it returns."
         if payload["customer"]:
             out["customer"] = await link_customer(payload["customer"], inserted)
+        out["summary_for_user"] = registration_outcome(inserted, out.get("customer"))
+        if any(e.get("device_url") for e in inserted):
+            out["next_step"] += " Give the customer each device_url: it is their product's own page with its details, support and claim options."
         return out

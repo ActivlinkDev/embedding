@@ -217,9 +217,9 @@ def test_passthrough_forwards_callers_token_and_defaults_to_its_pinned_tenant():
 
     out = structured(asyncio.run(run()))
     assert out["ok"]
-    assert [r.url.path for r in seen] == ["/device-register"]  # no /auth/token exchange
-    assert seen[0].headers["authorization"] == f"Bearer {token}"
-    assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
+    assert [r.url.path for r in seen] == ["/get-client", "/device-register"]  # no /auth/token exchange
+    assert all(r.headers["authorization"] == f"Bearer {token}" for r in seen)
+    assert json.loads(seen[1].content)["clientkey"] == "acme_uk"
 
 
 def test_passthrough_without_a_token_never_calls_the_api():
@@ -381,7 +381,7 @@ def test_swapped_token_reaches_the_tools_with_its_tenant_default():
         return await mcp.call_tool("register_devices", {"locale": "en_GB", "devices": [DEVICE]})
 
     assert structured(asyncio.run(run()))["ok"]
-    assert json.loads(seen[0].content)["clientkey"] == "acme_uk"
+    assert json.loads([r for r in seen if r.url.path == "/device-register"][0].content)["clientkey"] == "acme_uk"
 
 
 def test_a_bare_secret_is_refused_up_front_with_the_right_format_and_never_forwarded():
@@ -396,3 +396,56 @@ def test_a_bare_secret_is_refused_up_front_with_the_right_format_and_never_forwa
     assert status == 401 and b"client_id>:<client_secret" in body
     assert b"Xk3_not-a-jwt" not in body  # the value is never echoed back
     assert calls == [] and "token" not in seen
+
+
+def test_lookup_client_returns_only_the_public_fields():
+    record = {"ClientKey": "k", "Client_ID": "AO", "Client_Name": "AO.com", "Home": "https://www.ao.com/",
+              "Support": "https://www.ao.com/help", "Supported_Locale": ["en_GB", "fr_FR"],
+              "Logo_URL": "data:image/png;base64,AAAA", "Styles": {"Accent": "#fff"}, "Toggles": {"x": True}}
+    mcp, _ = build(lambda r: httpx.Response(200, json={"access_token": "t", "expires_in": 2700}) if r.url.path == "/auth/token"
+                   else httpx.Response(200, json=record))
+    out = structured(call(mcp, "lookup_client", {}))
+    assert out == {"ok": True, "name": "AO.com", "website": "https://www.ao.com/", "support_url": "https://www.ao.com/help",
+                   "supported_locales": ["en_GB", "fr_FR"]}
+
+
+def test_failures_carry_a_message_safe_to_say_to_the_customer():
+    from mcp_server.tools import customer_message
+    for status in (None, 401, 403, 404, 409, 422, 429, 500, 503):
+        text = customer_message(status)
+        assert text and not any(w in text.lower() for w in ("token", "scope", "401", "403", "clientkey", "http"))
+
+
+def test_input_and_proof_failures_found_before_any_api_call_carry_a_customer_message():
+    mcp, calls = build(lambda r: httpx.Response(200, json={"access_token": "t", "expires_in": 2700}))
+    bad_phone = structured(call(mcp, "send_customer_otp", {"phone": "nonsense"}))
+    empty_code = structured(call(mcp, "verify_customer_otp", {"phone": "+447911123456", "code": " "}))
+    bad_device = structured(call(mcp, "preview_registration", {"locale": "en_GB", "devices": [{"make": "", "model": ""}]}))
+    for out in (bad_phone, empty_code, bad_device):
+        assert out["ok"] is False and out["customer_message"]
+    assert "mobile number" in bad_phone["customer_message"] and "code" in empty_code["customer_message"]
+
+
+def test_a_registration_that_may_have_been_stored_never_tells_the_customer_to_just_retry():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        if request.url.path == "/device-register":
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={})
+
+    mcp, _ = build(handler)
+    out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]}))
+    assert not out["ok"] and "recorded" in out["error"]
+    assert "don't repeat" in out["customer_message"] and "try again" not in out["customer_message"]
+
+
+def test_lookup_client_reports_the_real_failure_not_a_404():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        return httpx.Response(503, json={"detail": "down"})
+
+    mcp, _ = build(handler)
+    out = structured(call(mcp, "lookup_client", {}))
+    assert out["status"] == 503 and "isn't responding" in out["customer_message"]

@@ -56,7 +56,7 @@ def call(mcp, name, args):
 
 
 def paths(calls):
-    return [c.url.path for c in calls if c.url.path != "/auth/token"]
+    return [c.url.path for c in calls if c.url.path not in ("/auth/token", "/get-client")]  # /get-client: the tenant read
 
 
 def test_send_otp_calls_the_existing_service_and_masks_the_number():
@@ -91,15 +91,15 @@ def test_register_with_a_customer_is_refused_without_verification_and_stores_not
 def test_preview_flags_an_unverified_phone():
     mcp, _ = build()
     out = call(mcp, "preview_registration", ARGS)
-    assert "Phone verified by one-time code: NO" in out["summary_for_user"]
-    assert any(m.startswith("Phone verification") for m in out["missing_details"])
+    assert "text you a one-off code" in out["summary_for_user"]
+    assert any(step.startswith("Confirm the customer's mobile") for step in out["before_registering"])
 
 
 def test_full_flow_verified_phone_registers_and_links():
     mcp, calls = build()
     proof = call(mcp, "verify_customer_otp", {"phone": PHONE, "code": "123456"})["phone_verification_token"]
     prev = call(mcp, "preview_registration", {**ARGS, "phone_verification_token": proof})
-    assert "Phone verified by one-time code: yes" in prev["summary_for_user"]
+    assert "mobile number is confirmed" in prev["summary_for_user"] and not prev["before_registering"]
     out = call(mcp, "register_devices", {**ARGS, "confirmation_token": prev["confirmation_token"], "phone_verification_token": proof})
     assert out["ok"] and out["customer"]["linked"] is True
     assert paths(calls) == ["/otp/verify", "/device-register", "/get-or-create-customer", "/pair-customer-devices"]
@@ -160,7 +160,7 @@ def test_otp_and_registration_use_the_same_normalised_number():
     proof = call(mcp, "verify_customer_otp", {"phone": "07911 123456", "code": "1", "locale": "en_GB"})["phone_verification_token"]
     typed = {**ARGS, "customer": {**CUSTOMER, "phone": "07911 123456"}}
     prev = call(mcp, "preview_registration", {**typed, "phone_verification_token": proof})
-    assert PHONE in prev["summary_for_user"] and "verified by one-time code: yes" in prev["summary_for_user"]
+    assert PHONE in prev["summary_for_user"] and "mobile number is confirmed" in prev["summary_for_user"]
     out = call(mcp, "register_devices", {**typed, "confirmation_token": prev["confirmation_token"], "phone_verification_token": proof})
     assert out["customer"]["linked"] is True
 
