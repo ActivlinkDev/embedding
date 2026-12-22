@@ -144,7 +144,7 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
     explicitly at registration is never moved: only `deliveryDate` is recorded.
 
     Contracts that were paid for while the device was registered as `delivery_pending` are held
-    in `PENDING_ACTIVATION`; this call activates them (their term starts now) and lists them in
+    in `PENDING_ACTIVATION`; this call activates them, with their term running from the warranty start date (not from the day of this call) and lists them in
     `contracts_activated`. Quotes already generated and active contracts are not changed. A cover quote cached for
     the device's landing page is discarded, so the next "Get cover" prices from the new start date.
 
@@ -192,7 +192,7 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
         raise HTTPException(status_code=404, detail="Device not found")
     # Cover that was paid for while the device awaited delivery starts now.
     from routers.contract.contract_service import release_for_delivery
-    activated = release_for_delivery(str(doc["_id"]))
+    activated = release_for_delivery(str(doc["_id"]), start)
     return {
         "device_id": str(doc["_id"]),
         "contracts_activated": activated,

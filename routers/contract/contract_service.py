@@ -392,12 +392,22 @@ def activate_unless_awaiting_delivery(doc: dict, term_months: int) -> bool:
     return True
 
 
-def release_for_delivery(device_id: str) -> list[str]:
+def release_for_delivery(device_id: str, start_date: str | None = None) -> list[str]:
     """Activate the paid contracts held for this device's delivery. Returns their references.
+
+    Cover starts on `start_date` (the device's warranty start date, `YYYY-MM-DD`), not on the day
+    the retailer reports the delivery, so a late update does not shorten the customer's cover.
+    Without a usable date it starts now.
 
     Each contract is claimed atomically first (`awaiting_delivery` true -> false), so concurrent
     or repeated calls activate it once. A failed activation puts the hold back for a retry.
     """
+    start = None
+    if start_date:
+        try:
+            start = datetime.strptime(start_date.strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            start = None
     released: list[str] = []
     while True:
         doc = contracts_collection.find_one_and_update(
@@ -406,15 +416,15 @@ def release_for_delivery(device_id: str) -> list[str]:
         if not doc:
             return released
         try:
-            activate(doc, doc.get("term_months") or 12)
+            activate(doc, doc.get("term_months") or 12, start=start)
         except Exception:
             contracts_collection.update_one({"_id": doc["_id"]}, {"$set": {"awaiting_delivery": True}})
             raise
         released.append(doc.get("reference"))
 
 
-def activate(doc: dict, term_months: int) -> None:
-    start = _now()
+def activate(doc: dict, term_months: int, start: datetime | None = None) -> None:
+    start = start or _now()
     end = _add_months(start, term_months)
     _apply(doc, "ACTIVE", _event("ACTIVATED", {"term_months": term_months}),
            extra={"start_date": start, "end_date": end, "term_months": term_months})

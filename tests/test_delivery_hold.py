@@ -15,7 +15,7 @@ def _device(monkeypatch, params):
     contracts = MagicMock()
     monkeypatch.setattr(svc, "contracts_collection", contracts)
     activated = []
-    monkeypatch.setattr(svc, "activate", lambda doc, months: activated.append(doc))
+    monkeypatch.setattr(svc, "activate", lambda doc, months, start=None: activated.append(doc))
     return contracts, activated
 
 
@@ -71,7 +71,27 @@ def test_the_delivery_update_clears_the_flag_and_releases_the_contracts(monkeypa
     from tests.test_warranty import _patch_setup
     route, devices, did = _patch_setup(monkeypatch, {"purchaseDate": "2025-05-01", "deliveryPending": True})
     import routers.contract.contract_service as service
-    monkeypatch.setattr(service, "release_for_delivery", lambda device_id: ["ACT-9"] if device_id == did else [])
+    monkeypatch.setattr(service, "release_for_delivery",
+                        lambda device_id, start=None: ["ACT-9"] if (device_id, start) == (did, "2025-05-04") else [])
     out = route.set_delivery_date(route.DeliveryDateRequest(device_id=did, delivery_date="2025-05-04"), scope="AO12345")
     assert out["contracts_activated"] == ["ACT-9"]
     assert devices.update_one.call_args[0][1]["$set"]["registrationParameters.deliveryPending"] is False
+
+
+def test_held_cover_starts_on_the_warranty_start_date_not_the_day_of_the_update(monkeypatch):
+    from datetime import datetime, timezone
+    contracts, _ = _device(monkeypatch, {})
+    monkeypatch.undo()  # use the real activate, with its writes captured
+    contracts = MagicMock()
+    contracts.find_one_and_update.side_effect = [{"_id": ObjectId(), "reference": "ACT-1", "status": "PENDING_ACTIVATION",
+                                                  "term_months": 24}, None]
+    monkeypatch.setattr(svc, "contracts_collection", contracts)
+    monkeypatch.setattr(svc, "_refresh_order", lambda _id: None)
+    svc.release_for_delivery(str(DEVICE), "2025-05-04")
+    update = contracts.update_one.call_args[0][1]["$set"]
+    assert update["start_date"] == datetime(2025, 5, 4, tzinfo=timezone.utc)
+    assert update["end_date"] == datetime(2027, 5, 4, tzinfo=timezone.utc)
+    # No usable date: starts now rather than failing.
+    contracts.find_one_and_update.side_effect = [{"_id": ObjectId(), "reference": "ACT-2", "status": "PENDING_ACTIVATION"}, None]
+    svc.release_for_delivery(str(DEVICE), "garbage")
+    assert contracts.update_one.call_args[0][1]["$set"]["start_date"].year >= 2026
