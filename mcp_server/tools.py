@@ -225,6 +225,31 @@ def summarise(plan: dict[str, Any], locale: str, phone_verified: bool = False) -
     }
 
 
+def device_url(base: str | None, cloud_id: Any) -> str | None:
+    """The customer's own page for a registered device: `<tenant host>/d/<cloudId>`. The cloud id is the
+    device's public, unguessable id; no link without it or without an https host for the tenant."""
+    from urllib.parse import quote
+
+    if not _valid_base(base) or not isinstance(cloud_id, str) or not cloud_id.strip():
+        return None
+    return f"{base.strip().rstrip('/')}/d/{quote(cloud_id.strip(), safe='')}"
+
+
+async def with_device_urls(api: ActivlinkApi, clientkey: str, inserted: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace each stored device's `cloudId` with a ready `device_url` (when the tenant has a host)."""
+    if not any(isinstance(e, dict) and e.get("cloudId") for e in inserted):
+        return inserted
+    base = await offer_base_for(api, clientkey)
+    out = []
+    for e in inserted:
+        e = dict(e)
+        url = device_url(base, e.pop("cloudId", None))
+        if url:
+            e["device_url"] = url
+        out.append(e)
+    return out
+
+
 def registration_outcome(inserted: list[dict[str, Any]], customer: dict[str, Any] | None) -> str:
     """One plain sentence or two for the customer: what was registered, and whether it is linked to them."""
     stored = sum(1 for e in inserted if e.get("deviceId") and e.get("skuStatus") in ("matched", "manual"))
@@ -240,6 +265,11 @@ def registration_outcome(inserted: list[dict[str, Any]], customer: dict[str, Any
     if customer is not None:
         parts.append("It's linked to your details." if customer.get("linked") else
                      ("" if not stored else "It's registered, but I couldn't link it to your details just yet."))
+    urls = [e["device_url"] for e in inserted if e.get("device_url")]
+    if urls:
+        parts.append(f"Here's your product's page: {urls[0]}" if len(urls) == 1
+                     else "Here are your product pages: " + ", ".join(urls))
+        parts.append("It has your product's details, plus support, claims and cover options.")
     return " ".join(p for p in parts if p) or "Nothing was registered."
 
 
@@ -643,10 +673,13 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         except ApiError as e:
             return _fail(e, write=True)
         inserted = result.get("inserted", []) if isinstance(result, dict) else []
+        inserted = await with_device_urls(api, payload["register"]["clientkey"], inserted)
         out: dict[str, Any] = {"ok": True, "devices": inserted, "count": len(inserted)}
         if any(e.get("deviceId") and e.get("skuStatus") in ("matched", "manual") for e in inserted):
             out["next_step"] = "Offer the customer insurance options: call get_cover_options once for each stored device (deviceId) and present what it returns."
         if payload["customer"]:
             out["customer"] = await link_customer(payload["customer"], inserted)
         out["summary_for_user"] = registration_outcome(inserted, out.get("customer"))
+        if any(e.get("device_url") for e in inserted):
+            out["next_step"] += " Give the customer each device_url: it is their product's own page with its details, support and claim options."
         return out

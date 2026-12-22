@@ -80,3 +80,4 @@ The connector is meant to sit inside a manufacturer's or retailer's chat agent t
 - `register_devices` ends with a `summary_for_user` of what was registered and whether it is linked.
 - `lookup_client` returns only name, website, support and contact links and supported locales; logos, styling and settings stay out.
 - `clientkey` arguments are described as "leave empty": a credential is pinned to its client anyway.
+- After a registration, each newly stored device carries a `device_url`: the customer's own page for that product, `<redirect_base_url>/d/<cloudId>`. It needs the `cloudId` that `/device-register` returns and an https `redirect_base_url` on the tenant; without either there is no link.

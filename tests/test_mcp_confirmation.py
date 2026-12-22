@@ -189,3 +189,45 @@ def test_no_customer_means_not_linked_and_the_preview_says_so():
     assert "won't be linked" in prev["summary_for_user"]
     out = call(mcp, "register_devices", {**args, "confirmation_token": prev["confirmation_token"]})
     assert out["ok"] and "customer" not in out and paths(calls) == ["/device-register"]
+
+
+def _device_page_build(inserted, record):
+    import httpx as _httpx
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        path = request.url.path
+        if path == "/auth/token":
+            return _httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        if path == "/get-client":
+            return _httpx.Response(200, json=record)
+        return _httpx.Response(200, json={"inserted": inserted})
+
+    api = ActivlinkApi(Settings("http://api", "cid", "secret", "service", "acme_uk", "en_GB", 5), transport=_httpx.MockTransport(handler))
+    m = MCPServer("t")
+    register_tools(m, api)
+    return m, calls
+
+
+def test_each_stored_device_gets_its_own_page_link_on_the_tenants_host(monkeypatch):
+    monkeypatch.setenv("MCP_REQUIRE_CONFIRMATION", "false")
+    mcp, _ = _device_page_build(
+        [{"deviceId": "d1", "cloudId": "abc123", "skuStatus": "matched"}], {"redirect_base_url": "https://ao.registermyproduct.io/"})
+    out = call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]})
+    assert out["devices"] == [{"deviceId": "d1", "skuStatus": "matched", "device_url": "https://ao.registermyproduct.io/d/abc123"}]
+    assert "https://ao.registermyproduct.io/d/abc123" in out["summary_for_user"]
+    assert "device_url" in out["next_step"]
+
+
+@pytest.mark.parametrize("inserted,record", [
+    ([{"deviceId": "d1", "skuStatus": "matched"}], {"redirect_base_url": "https://ao.registermyproduct.io"}),   # API not yet returning cloudId
+    ([{"deviceId": "d1", "cloudId": "abc", "skuStatus": "matched"}], {}),                                       # tenant has no host
+    ([{"deviceId": "d1", "cloudId": "abc", "skuStatus": "matched"}], {"redirect_base_url": "http://insecure"}),  # not https
+])
+def test_no_page_link_without_a_cloud_id_or_a_https_tenant_host(monkeypatch, inserted, record):
+    monkeypatch.setenv("MCP_REQUIRE_CONFIRMATION", "false")
+    mcp, _ = _device_page_build(inserted, record)
+    out = call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]})
+    assert out["ok"] and all("device_url" not in d and "cloudId" not in d for d in out["devices"])
+    assert "/d/" not in out["summary_for_user"]
