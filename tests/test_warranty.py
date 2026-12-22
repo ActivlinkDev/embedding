@@ -110,6 +110,8 @@ def test_a_later_delivery_date_moves_the_start_and_both_expiries(monkeypatch):
     assert out["manufacturer_warranty"]["labourExpiry"] == "2026-05-20"
     query, update = devices.update_one.call_args[0][:2]
     assert query["client"] == "AO"  # the write is tenant-scoped too
+    # The lookup must fetch the owner, or that filter could never match a real document.
+    assert devices.find_one.call_args[0][1].get("client") == 1
     assert update["$set"]["registrationParameters.warrantyStartDate"] == "2025-05-20"
     assert "coverQuote" in update["$unset"]
 

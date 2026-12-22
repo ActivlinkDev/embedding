@@ -161,7 +161,7 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
         if not client_id:
             raise HTTPException(status_code=404, detail="Device not found")
         query["client"] = client_id
-    doc = devices_collection.find_one(query, {"registrationParameters": 1, "identifiers": 1})
+    doc = devices_collection.find_one(query, {"registrationParameters": 1, "identifiers": 1, "client": 1})
     if not doc:
         raise HTTPException(status_code=404, detail="Device not found")
 
