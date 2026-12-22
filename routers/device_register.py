@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List, Any
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
+from utils.cloud_id import new_cloud_id
 from routers.sku.catalog_dependencies import catalog
 from routers.sku.category_validation import validate_category
 from utils.category_tree import loaded as taxonomy_loaded
@@ -594,7 +595,9 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
             "customSkuId": customsku_id,
             "masterSkuId": mastersku_id,
             "skuStatus": matched_status,
-            "registeredAt": datetime.utcnow().isoformat() + "Z"
+            "registeredAt": datetime.utcnow().isoformat() + "Z",
+            # Public, unguessable id for the device's landing page (/d/<cloudId>).
+            "cloudId": new_cloud_id(),
         }
 
         result = devices_collection.insert_one(device_doc)
@@ -602,6 +605,7 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
 
         inserted.append({
             "deviceId": device_doc["_id"],
+            "cloudId": device_doc["cloudId"],
             "skuStatus": matched_status
         })
 

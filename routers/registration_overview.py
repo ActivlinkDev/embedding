@@ -8,6 +8,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from utils.cloud_id import ensure_cloud_id
 from utils.dependencies import verify_token
 from utils.media import RECEIPT_TYPES, decode_upload
 from utils.mongo import require_client
@@ -68,7 +69,8 @@ def my_registrations(body: MyRegistrationsRequest, _: None = Depends(verify_toke
         image = master.get('imageUrl') or (localized.get('assets') or {}).get('primaryImage')
         parameters = doc.get('registrationParameters') or {}
         devices.append({
-            'deviceId': str(doc['_id']), 'identifiers': doc.get('identifiers') or {},
+            'deviceId': str(doc['_id']), 'cloudId': doc.get('cloudId') or ensure_cloud_id(devices_collection, doc['_id']),
+            'identifiers': doc.get('identifiers') or {},
             'uniqueParameters': {'serial': (doc.get('uniqueParameters') or {}).get('serial')},
             'registrationParameters': {key: parameters.get(key) for key in ('purchaseDate', 'price', 'currency')},
             'registeredAt': doc.get('registeredAt'),
