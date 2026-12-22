@@ -27,6 +27,9 @@ class DevicePageRequest(BaseModel):
 
 
 def _text(value):
+    # IMEIs and serials can arrive as numbers (the registration models accept any type).
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(int(value)) if float(value).is_integer() else str(value)
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 

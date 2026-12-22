@@ -77,3 +77,11 @@ def test_product_section_falls_back_when_locale_missing():
     section = dp.product_section(master, "en_GB")
     assert section["title"] == "Titel" and section["documents"] == [
         {"label": "Manual", "url": "https://d/m.pdf", "contentType": None}]
+
+
+def test_numeric_identifiers_are_kept(monkeypatch):
+    doc = _doc()
+    doc["uniqueParameters"] = {"serial": 12345, "imei": 356938035643809}
+    _setup(monkeypatch, doc)
+    device = dp.device_page(dp.DevicePageRequest(cloud_id=CID, clientkey="AO12345"))["device"]
+    assert device["imei"] == "356938035643809" and device["serial"] == "12345"
