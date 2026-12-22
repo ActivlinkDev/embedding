@@ -25,7 +25,7 @@ def parse_months(value: Any) -> Optional[int]:
         return None
     try:
         months = int(float(str(value).strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # "abc", "nan", "inf", "1e999"
         return None
     return months if 0 < months <= 1200 else None
 

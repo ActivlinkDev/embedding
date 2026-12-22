@@ -25,3 +25,9 @@ def test_unknown_inputs_give_no_date_rather_than_a_guess():
 def test_one_length_missing_still_dates_the_other():
     w = manufacturer_warranty("2025-05-01", "", 12)
     assert w["partsExpiry"] is None and w["labourExpiry"] == "2026-05-01"
+
+
+def test_non_finite_or_overflowing_lengths_are_unknown_not_errors():
+    for bad in ("Infinity", "-inf", "nan", "1e999", float("inf")):
+        w = manufacturer_warranty("2025-05-01", bad, bad)
+        assert w["partsMonths"] is None and w["partsExpiry"] is None
