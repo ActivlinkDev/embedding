@@ -6,10 +6,14 @@ the product is and what was registered: it never carries the customer, their pho
 the price paid, or the receipt. A cloud id that does not exist, or belongs to another client, is
 an identical 404.
 """
+from datetime import datetime, timedelta
+from typing import Optional
+
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from routers.embedded_quote import EmbeddedQuoteRequest, embedded_quote
 from utils.cloud_id import is_cloud_id
 from utils.dependencies import verify_token
 from utils.mongo import require_client
@@ -100,3 +104,57 @@ def device_page(body: DevicePageRequest, _: None = Depends(verify_token)):
         },
         'product': product_section(master, locale) if master else None,
     }
+
+
+class DeviceCoverRequest(DevicePageRequest):
+    # Regional pricing only; the customer types it on the device page when asked.
+    postcode: Optional[str] = Field(None, max_length=16)
+
+
+COVER_QUOTE_REUSE = timedelta(hours=12)
+
+
+@router.post('/device-page/cover', summary='Quote cover for a device from its landing page')
+async def device_page_cover(body: DeviceCoverRequest, _: None = Depends(verify_token)):
+    """Generate (or reuse) a cover quote for the device, so the "Get cover" button can open the
+    offer page directly. Pricing comes entirely from the stored device and the client's rules,
+    exactly as `/embedded_quote`; nothing the browser sends sets the price.
+
+    Returns ``{quote_id, device_id}`` for ``/offer?quoteId=&deviceId=``. A device with nothing to
+    offer is a 404 (``no_cover``); regional pricing without a valid postcode is a 422 whose
+    ``detail.code`` is ``postcode_required`` / ``postcode_invalid``.
+    """
+    client_id = client_id_for_key(body.clientkey)
+    if not client_id:
+        raise HTTPException(400, 'Invalid clientkey.')
+    if not is_cloud_id(body.cloud_id):
+        raise HTTPException(404, 'Device not found')
+    doc = devices_collection.find_one({'cloudId': body.cloud_id, 'client': client_id})
+    if not doc:
+        raise HTTPException(404, 'Device not found')
+    device_id = str(doc['_id'])
+
+    # One quote per device per window: repeated clicks (or a refresh) reuse it rather than
+    # storing a new quote each time.
+    existing = doc.get('coverQuote') or {}
+    created = existing.get('createdAt')
+    if existing.get('quoteId') and isinstance(created, datetime) and datetime.utcnow() - created < COVER_QUOTE_REUSE:
+        return {'quote_id': existing['quoteId'], 'device_id': device_id, 'reused': True}
+
+    try:
+        quote = await embedded_quote(
+            EmbeddedQuoteRequest(device_id=device_id, clientKey=body.clientkey,
+                                 postcode=(body.postcode or '').strip() or None),
+            None, scope=body.clientkey)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(404, {'code': 'no_cover', 'message': 'No cover is available for this device.'})
+        raise
+    # Nothing priced (every term unrated) is the same answer as nothing assigned.
+    priced = any(opt.get('status') == 'ok' for line in quote.get('responses') or [] for opt in line.get('options') or [])
+    if not priced:
+        raise HTTPException(404, {'code': 'no_cover', 'message': 'No cover is available for this device.'})
+    devices_collection.update_one(
+        {'_id': doc['_id'], 'client': client_id},
+        {'$set': {'coverQuote': {'quoteId': quote['quote_id'], 'createdAt': datetime.utcnow()}}})
+    return {'quote_id': quote['quote_id'], 'device_id': device_id}
