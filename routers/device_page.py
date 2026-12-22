@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from routers.embedded_quote import EmbeddedQuoteRequest, embedded_quote
 from utils.cloud_id import is_cloud_id
 from utils.dependencies import verify_token
+from utils.warranty import manufacturer_warranty
 from utils.mongo import require_client
 from utils.tenant import client_id_for_key
 
@@ -72,6 +73,17 @@ def product_section(master: dict, locale: str) -> dict:
     }
 
 
+def _warranty(doc: dict) -> dict:
+    """The stored manufacturer warranty; devices registered before it was stored are derived from
+    their own identifiers and purchase date (nothing is written back)."""
+    stored = doc.get('manufacturerWarranty')
+    if isinstance(stored, dict):
+        return {k: stored.get(k) for k in ('partsMonths', 'labourMonths', 'partsExpiry', 'labourExpiry')}
+    identifiers = doc.get('identifiers') or {}
+    return manufacturer_warranty((doc.get('registrationParameters') or {}).get('purchaseDate'),
+                                 identifiers.get('gteeParts'), identifiers.get('gteeLabour'))
+
+
 @router.post('/device-page', summary='Landing page data for a registered device by cloud id')
 def device_page(body: DevicePageRequest, _: None = Depends(verify_token)):
     client_id = client_id_for_key(body.clientkey)
@@ -103,6 +115,7 @@ def device_page(body: DevicePageRequest, _: None = Depends(verify_token)):
             'serial': _text(unique.get('serial')), 'imei': _text(unique.get('imei')), 'mac': _text(unique.get('MAC')),
             'purchaseDate': parameters.get('purchaseDate'), 'registeredAt': doc.get('registeredAt'),
         },
+        'warranty': _warranty(doc),
         'product': product_section(master, locale) if master else None,
     }
 
