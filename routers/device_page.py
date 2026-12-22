@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from routers.embedded_quote import EmbeddedQuoteRequest, embedded_quote
 from utils.cloud_id import is_cloud_id
 from utils.dependencies import verify_token
-from utils.warranty import manufacturer_warranty
+from utils.warranty import manufacturer_warranty, warranty_start_date
 from utils.mongo import require_client
 from utils.tenant import client_id_for_key
 
@@ -74,13 +74,11 @@ def product_section(master: dict, locale: str) -> dict:
 
 
 def _warranty(doc: dict) -> dict:
-    """The stored manufacturer warranty; devices registered before it was stored are derived from
-    their own identifiers and purchase date (nothing is written back)."""
-    stored = doc.get('manufacturerWarranty')
-    if isinstance(stored, dict):
-        return {k: stored.get(k) for k in ('partsMonths', 'labourMonths', 'partsExpiry', 'labourExpiry')}
+    """The manufacturer warranty, always derived from the device's guarantee months and its current
+    warranty start date, so a delivery date added after registration is reflected (nothing is
+    written back; `manufacturerWarranty` on the record is the registration-time snapshot)."""
     identifiers = doc.get('identifiers') or {}
-    return manufacturer_warranty((doc.get('registrationParameters') or {}).get('purchaseDate'),
+    return manufacturer_warranty(warranty_start_date(doc.get('registrationParameters')),
                                  identifiers.get('gteeParts'), identifiers.get('gteeLabour'))
 
 

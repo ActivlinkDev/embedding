@@ -9,6 +9,7 @@ from utils.dependencies import caller_client_key, verify_token
 from utils.tenant import client_id_for_key
 from .product_assignment import assign_products, coerce_device_working, product_type, ProductAssignmentRequest
 from utils.mongo import require_client
+from utils.warranty import warranty_start_date
 
 router = APIRouter(tags=["Assignments"])
 
@@ -188,7 +189,9 @@ def assign_product_for_device(
         if not locale or not locale.strip():
             raise HTTPException(status_code=400, detail="Device 'locale' is missing or blank.")
 
-        purchase_date = device.get("registrationParameters", {}).get("purchaseDate")
+        # Cover (age, eligibility, price) runs from the warranty start date, which is the purchase
+        # date unless the device carries its own.
+        purchase_date = warranty_start_date(device.get("registrationParameters"))
         if not purchase_date:
             purchase_date = datetime.utcnow().strftime("%Y-%m-%d")
 

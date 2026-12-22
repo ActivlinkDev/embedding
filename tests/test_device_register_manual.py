@@ -223,3 +223,56 @@ def test_duplicate_detection_still_short_circuits_a_manual_device(monkeypatch):
     assert entry["skuStatus"] == "duplicate record found"
     assert entry["deviceId"] == str(existing_id)
     devices.insert_one.assert_not_called()
+
+
+def _register(monkeypatch, **unique):
+    seed_taxonomy(monkeypatch)
+    devices = mock_collections(monkeypatch, resolved=None)
+    payload = make_payload(
+        Identifiers={"make": "Beko", "model": "WTB1000X1W", "category": "Washer Dryer",
+                     "gtee_parts": "24", "gtee_labour": "12"},
+        Unique_Parameters={"serial": "SN-1", "purchase_date": "2025-05-01", **unique},
+        allow_manual=True)
+    result = route.device_register(payload)
+    return result, devices
+
+
+def test_warranty_start_defaults_to_the_purchase_date(monkeypatch):
+    _, devices = _register(monkeypatch)
+    stored = devices.insert_one.call_args.args[0]
+    assert stored["registrationParameters"]["warrantyStartDate"] == "2025-05-01"
+    assert stored["registrationParameters"]["deliveryDate"] == ""
+    assert stored["registrationParameters"]["warrantyStartDefaulted"] is True
+    assert stored["manufacturerWarranty"]["labourExpiry"] == "2026-05-01"
+
+
+def test_delivery_date_becomes_the_default_start_date(monkeypatch):
+    _, devices = _register(monkeypatch, delivery_date="2025-05-03")
+    stored = devices.insert_one.call_args.args[0]
+    assert stored["registrationParameters"]["warrantyStartDate"] == "2025-05-03"
+    assert stored["registrationParameters"]["warrantyStartDefaulted"] is True
+    assert stored["manufacturerWarranty"]["labourExpiry"] == "2026-05-03"
+
+
+def test_a_delivery_date_before_the_purchase_date_does_not_move_the_start(monkeypatch):
+    _, devices = _register(monkeypatch, delivery_date="2025-04-28")
+    params = devices.insert_one.call_args.args[0]["registrationParameters"]
+    assert params["warrantyStartDate"] == "2025-05-01" and params["deliveryDate"] == "2025-04-28"
+
+
+def test_a_supplied_warranty_start_date_drives_cover_and_expiry_not_the_purchase_date(monkeypatch):
+    _, devices = _register(monkeypatch, delivery_date="2025-05-03", warranty_start_date="2025-05-10")
+    stored = devices.insert_one.call_args.args[0]
+    params = stored["registrationParameters"]
+    assert (params["purchaseDate"], params["deliveryDate"], params["warrantyStartDate"]) == (
+        "2025-05-01", "2025-05-03", "2025-05-10")
+    assert params["warrantyStartDefaulted"] is False
+    assert stored["manufacturerWarranty"]["partsExpiry"] == "2027-05-10"
+    assert stored["manufacturerWarranty"]["labourExpiry"] == "2026-05-10"
+
+
+@pytest.mark.parametrize("field", ["delivery_date", "warranty_start_date"])
+def test_a_malformed_order_or_start_date_fails_only_that_device(monkeypatch, field):
+    result, devices = _register(monkeypatch, **{field: "03/05/2025"})
+    assert result["inserted"][0]["skuStatus"] == "error"
+    devices.insert_one.assert_not_called()

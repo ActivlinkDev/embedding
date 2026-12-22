@@ -1,6 +1,9 @@
 from typing import Optional
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Query, HTTPException
+from pydantic import BaseModel, Field
 from bson import ObjectId
 import os
 
@@ -8,6 +11,7 @@ from utils.dependencies import caller_client_key, verify_token
 from utils.api_docs import error, json_response, FORBIDDEN, UNAUTHORIZED
 from utils.mongo import require_client
 from utils.tenant import client_id_for_key
+from utils.warranty import manufacturer_warranty, parse_purchase_date, warranty_start_date
 
 router = APIRouter(tags=["Devices"])
 
@@ -111,3 +115,82 @@ def get_device_by_id(
     if not doc:
         raise HTTPException(status_code=404, detail="Device not found")
     return {"data": _serialize(doc)}
+
+
+class DeliveryDateRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=64, description="The device `_id` from `POST /device-register`.")
+    delivery_date: str = Field(description="Date the product was delivered, **`YYYY-MM-DD`**.", examples=["2025-05-03"])
+
+
+@router.patch(
+    "/devices/delivery-date",
+    dependencies=[Depends(verify_token)],
+    summary="Record a device's delivery date and recalculate its warranty dates",
+    responses={
+        401: UNAUTHORIZED,
+        403: FORBIDDEN,
+        404: error("The device does not exist, or belongs to another client.", "Device not found"),
+        422: error("`delivery_date` is not a real `YYYY-MM-DD` date.", "delivery_date must be YYYY-MM-DD"),
+    },
+)
+def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(caller_client_key)):
+    """
+    Record (or correct) when a registered device was delivered. Called by the retailer's own
+    system, never from the customer-facing pages.
+
+    The warranty start date moves to the delivery date **only when it is later than the purchase
+    date**; otherwise it stays at the purchase date. The manufacturer parts and labour expiry
+    dates are recalculated from the resulting start date. A start date that was supplied
+    explicitly at registration is never moved: only `deliveryDate` is recorded.
+
+    Quotes already generated and contracts already sold are not changed. A cover quote cached for
+    the device's landing page is discarded, so the next "Get cover" prices from the new start date.
+
+    **Tenant-scoped**: a caller pinned to a ClientKey can only update that client's devices.
+    """
+    delivered = parse_purchase_date(body.delivery_date)
+    if not delivered or body.delivery_date.strip() != delivered.isoformat():
+        raise HTTPException(status_code=422, detail="delivery_date must be YYYY-MM-DD")
+    try:
+        objid = ObjectId(body.device_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Device not found")
+    query = {"_id": objid}
+    if scope is not None:
+        client_id = client_id_for_key(scope)
+        if not client_id:
+            raise HTTPException(status_code=404, detail="Device not found")
+        query["client"] = client_id
+    doc = devices_collection.find_one(query, {"registrationParameters": 1, "identifiers": 1})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    params = {**(doc.get("registrationParameters") or {}), "deliveryDate": delivered.isoformat()}
+    previous = warranty_start_date(doc.get("registrationParameters"))
+    start = warranty_start_date(params)
+    identifiers = doc.get("identifiers") or {}
+    warranty = manufacturer_warranty(start, identifiers.get("gteeParts"), identifiers.get("gteeLabour"))
+    update = {
+        "registrationParameters.deliveryDate": delivered.isoformat(),
+        "manufacturerWarranty": warranty,
+        "deliveryDateUpdatedAt": datetime.utcnow().isoformat() + "Z",
+    }
+    # Only a defaulted start moves; one the retailer supplied at registration stays put.
+    if not (doc.get("registrationParameters") or {}).get("warrantyStartDate") or \
+            (doc.get("registrationParameters") or {}).get("warrantyStartDefaulted"):
+        update["registrationParameters.warrantyStartDate"] = start
+        update["registrationParameters.warrantyStartDefaulted"] = True
+    changed = start != previous
+    result = devices_collection.update_one(
+        {"_id": doc["_id"], "client": doc.get("client")},
+        {"$set": update, **({"$unset": {"coverQuote": ""}} if changed else {})},
+    )
+    if not result.matched_count:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return {
+        "device_id": str(doc["_id"]),
+        "delivery_date": delivered.isoformat(),
+        "warranty_start_date": start,
+        "warranty_start_changed": changed,
+        "manufacturer_warranty": warranty,
+    }

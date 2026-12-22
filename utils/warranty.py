@@ -48,3 +48,28 @@ def manufacturer_warranty(purchase_date: Any, parts_months: Any, labour_months: 
         "partsMonths": parts, "labourMonths": labour,
         "partsExpiry": expiry(parts), "labourExpiry": expiry(labour),
     }
+
+
+def warranty_start_date(registration_parameters: Any) -> str:
+    """The date a device's cover starts from, as a stored `YYYY-MM-DD` string ("" when unknown).
+
+    A retailer's cover normally starts at delivery, an OEM's at the receipt's purchase date. In
+    order: a start date supplied at registration; else the delivery date when it is *later* than
+    the purchase date; else the purchase date. A stored `warrantyStartDate` flagged
+    `warrantyStartDefaulted` was only ever a default, so it is re-derived from the current
+    delivery/purchase dates. Devices registered before these fields existed start at their
+    purchase date.
+    """
+    params = registration_parameters if isinstance(registration_parameters, dict) else {}
+    if not params.get("warrantyStartDefaulted"):
+        supplied = params.get("warrantyStartDate")
+        if isinstance(supplied, str) and supplied.strip():
+            return supplied.strip()
+    purchase = params.get("purchaseDate")
+    purchase = purchase.strip() if isinstance(purchase, str) else ""
+    delivered, bought = parse_purchase_date(params.get("deliveryDate")), parse_purchase_date(purchase)
+    if delivered and (not bought or delivered > bought):
+        return delivered.isoformat()
+    # Not validated here: a malformed stored purchase date must still fail where it is used
+    # (assignment rejects it) rather than silently become today.
+    return purchase
