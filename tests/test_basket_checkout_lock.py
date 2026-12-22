@@ -133,6 +133,9 @@ def test_lines_added_after_checkout_are_not_issued(checkout, monkeypatch):
     contracts.find_one.return_value = None
     contracts.insert_one.side_effect = lambda d: issued.append(d) or MagicMock(inserted_id=ObjectId())
     monkeypatch.setattr(cs, "contracts_collection", contracts)
+    devices = MagicMock()
+    devices.find_one.return_value = None  # a device not awaiting delivery: activates on payment
+    monkeypatch.setattr(cs, "devices_collection", devices)
     monkeypatch.setattr(cs, "_next_reference", lambda: "C-1")
 
     session = {"id": sid, "mode": "payment", "payment_status": "paid", "amount_total": 4999,
