@@ -414,3 +414,38 @@ def test_failures_carry_a_message_safe_to_say_to_the_customer():
     for status in (None, 401, 403, 404, 409, 422, 429, 500, 503):
         text = customer_message(status)
         assert text and not any(w in text.lower() for w in ("token", "scope", "401", "403", "clientkey", "http"))
+
+
+def test_input_and_proof_failures_found_before_any_api_call_carry_a_customer_message():
+    mcp, calls = build(lambda r: httpx.Response(200, json={"access_token": "t", "expires_in": 2700}))
+    bad_phone = structured(call(mcp, "send_customer_otp", {"phone": "nonsense"}))
+    empty_code = structured(call(mcp, "verify_customer_otp", {"phone": "+447911123456", "code": " "}))
+    bad_device = structured(call(mcp, "preview_registration", {"locale": "en_GB", "devices": [{"make": "", "model": ""}]}))
+    for out in (bad_phone, empty_code, bad_device):
+        assert out["ok"] is False and out["customer_message"]
+    assert "mobile number" in bad_phone["customer_message"] and "code" in empty_code["customer_message"]
+
+
+def test_a_registration_that_may_have_been_stored_never_tells_the_customer_to_just_retry():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        if request.url.path == "/device-register":
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={})
+
+    mcp, _ = build(handler)
+    out = structured(call(mcp, "register_devices", {"locale": "en_GB", "devices": [DEVICE]}))
+    assert not out["ok"] and "recorded" in out["error"]
+    assert "don't repeat" in out["customer_message"] and "try again" not in out["customer_message"]
+
+
+def test_lookup_client_reports_the_real_failure_not_a_404():
+    def handler(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 2700})
+        return httpx.Response(503, json={"detail": "down"})
+
+    mcp, _ = build(handler)
+    out = structured(call(mcp, "lookup_client", {}))
+    assert out["status"] == 503 and "isn't responding" in out["customer_message"]

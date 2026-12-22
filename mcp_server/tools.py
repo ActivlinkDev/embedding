@@ -65,8 +65,26 @@ def customer_message(status: int | None) -> str:
     return "Some of the details need correcting. Let's go through them again."
 
 
-def _fail(error: ApiError) -> dict[str, Any]:
-    return {"ok": False, "status": error.status, "error": error.message, "customer_message": customer_message(error.status)}
+UNSURE_WRITE_MESSAGE = ("I'm not sure whether that went through, so please don't repeat it yet. "
+                        "Let me check first, and I'll let you know.")
+
+
+def _fail(error: ApiError, write: bool = False) -> dict[str, Any]:
+    """A failure from the API. For a write, a timeout or server error may have come after the record was
+    stored, so the customer is told to wait for a check rather than to try again."""
+    message = customer_message(error.status)
+    if write and (error.status is None or error.status >= 500):
+        message = UNSURE_WRITE_MESSAGE
+    return {"ok": False, "status": error.status, "error": error.message, "customer_message": message}
+
+
+def _local(status: int, error: str, say: str | None = None) -> dict[str, Any]:
+    """A failure found before any API call (bad input, missing proof)."""
+    return {"ok": False, "status": status, "error": error, "customer_message": say or customer_message(status)}
+
+
+PHONE_INVALID_SAY = "That doesn't look like a valid mobile number. Could you check it, including the country code?"
+PHONE_UNVERIFIED_SAY = "I need to confirm your mobile number with a one-off code before I can register this."
 
 
 def validate_device(device: DeviceInput) -> str | None:
@@ -317,20 +335,25 @@ def _env_offer_base(clientkey: str) -> str | None:
         return None
 
 
-async def client_record_for(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
-    """The tenant's ClientKey record (`GET /get-client`), cached for a few minutes. A failed lookup
-    gives an empty record and is not cached, so it can never block a registration or a quote."""
+async def fetch_client_record(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
+    """The tenant's ClientKey record (`GET /get-client`), cached for a few minutes. Raises ApiError."""
     now = time.monotonic()
     hit = _CLIENT_CACHE.get(clientkey)
     if hit and hit[0] > now:
         return hit[1]
-    try:
-        record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
-    except ApiError:
-        return {}
+    record = await api.request("GET", "/get-client", params={"clientkey": clientkey})
     record = record if isinstance(record, dict) else {}
     _CLIENT_CACHE[clientkey] = (now + _CLIENT_TTL, record)
     return record
+
+
+async def client_record_for(api: ActivlinkApi, clientkey: str) -> dict[str, Any]:
+    """Best effort: a failed lookup gives an empty record and is not cached, so it can never block a
+    registration or a quote."""
+    try:
+        return await fetch_client_record(api, clientkey)
+    except ApiError:
+        return {}
 
 
 async def offer_base_for(api: ActivlinkApi, clientkey: str) -> str | None:
@@ -376,11 +399,11 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         Use it to speak on that brand's behalf. Only these public fields are returned; the rest of the
         client record (logos, styling, settings) is deliberately left out."""
         try:
-            record = await client_record_for(api, api.resolve_client_key(clientkey))
+            record = await fetch_client_record(api, api.resolve_client_key(clientkey))
         except ApiError as e:
             return _fail(e)
         if not record:
-            return {"ok": False, "status": 404, "error": "No client record found.", "customer_message": customer_message(404)}
+            return _local(404, "No client record found.")
         return {"ok": True, **{out: record[src] for out, src in PUBLIC_CLIENT_FIELDS if isinstance(record.get(src), (str, list)) and record.get(src)}}
 
     @mcp.tool(annotations=read_only)
@@ -476,15 +499,15 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """Validate and build the register payload; returns (payload, None) or (None, error dict)."""
         for device in devices:
             if problem := validate_device(device):
-                return None, {"ok": False, "status": 422, "error": problem}
+                return None, _local(422, problem)
         customer = clean_customer(customer)
         if customer and customer.phone.strip():
             if normalised := normalise_phone(customer.phone, locale):
                 customer = customer.model_copy(update={"phone": normalised})
         if problem := validate_customer(customer):
-            return None, {"ok": False, "status": 422, "error": problem}
+            return None, _local(422, problem)
         if not locale.strip():
-            return None, {"ok": False, "status": 422, "error": "locale is required."}
+            return None, _local(422, "locale is required.")
         try:
             source = (source or "").strip() or await channel_source_for(api, api.resolve_client_key(clientkey))
             return build_register_payload(api, locale, source, devices, customer, clientkey), None
@@ -528,7 +551,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """
         phone = normalise_phone(phone, locale_or_default(locale))
         if not phone:
-            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale. Ask the customer to repeat it, with the country code if it is not a local number."}
+            return _local(422, "That is not a valid phone number for this locale. Ask the customer to repeat it, with the country code if it is not a local number.", PHONE_INVALID_SAY)
         try:
             result = await api.request("POST", "/otp/request", json={"phone": phone, "channel": "sms"})
         except ApiError as e:
@@ -549,9 +572,9 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         """
         phone = normalise_phone(phone, locale_or_default(locale))
         if not phone:
-            return {"ok": False, "status": 422, "error": "That is not a valid phone number for this locale."}
+            return _local(422, "That is not a valid phone number for this locale.", PHONE_INVALID_SAY)
         if not code.strip():
-            return {"ok": False, "status": 422, "error": "code is required."}
+            return _local(422, "code is required.", "I need the code from the text message. Could you read it to me?")
         try:
             key = api.resolve_client_key(clientkey)
             await api.request("POST", "/otp/verify", json={"phone": phone, "code": code.strip(), "channel": "sms"})
@@ -610,15 +633,15 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         if error:
             return error
         if confirm.required() and (problem := confirm.check(confirmation_token, payload)):
-            return {"ok": False, "status": 409, "error": problem}
+            return _local(409, problem)
         if payload["customer"] and confirm.otp_required() and (
             problem := confirm.check_phone_proof(phone_verification_token, payload["customer"]["telephone"], payload["register"]["clientkey"])
         ):
-            return {"ok": False, "status": 403, "error": problem}
+            return _local(403, problem, PHONE_UNVERIFIED_SAY)
         try:
             result = await api.request("POST", "/device-register", json=payload["register"])
         except ApiError as e:
-            return _fail(e)
+            return _fail(e, write=True)
         inserted = result.get("inserted", []) if isinstance(result, dict) else []
         out: dict[str, Any] = {"ok": True, "devices": inserted, "count": len(inserted)}
         if any(e.get("deviceId") and e.get("skuStatus") in ("matched", "manual") for e in inserted):
