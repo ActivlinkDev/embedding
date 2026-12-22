@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List, Any
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
+from utils.cloud_id import new_cloud_id
 from routers.sku.catalog_dependencies import catalog
 from routers.sku.category_validation import validate_category
 from utils.category_tree import loaded as taxonomy_loaded
