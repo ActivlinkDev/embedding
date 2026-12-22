@@ -74,8 +74,8 @@ def test_options_are_flattened_for_the_customer_and_unpriced_terms_counted():
     shown = present_options(QUOTE)
     assert shown["unpriced_terms"] == 1
     assert shown["options"] == [
-        {"product_id": "EX1", "term_months": 24, "price": 71.49, "price_pence": 7149, "currency": "GBP", "billing": "one-off"},
-        {"product_id": "WF1", "term_months": 1, "price": 4.99, "price_pence": 499, "currency": "GBP", "billing": "monthly", "first_payment": 9.98},
+        {"product_id": "EX1", "term_months": 24, "price": 71.49, "price_pence": 7149, "currency": "GBP", "billing": "one-off", "price_text": "£71.49 one-off"},
+        {"product_id": "WF1", "term_months": 1, "price": 4.99, "price_pence": 499, "currency": "GBP", "billing": "monthly", "first_payment": 9.98, "price_text": "£4.99 a month (first payment £9.98)"},
     ]
 
 

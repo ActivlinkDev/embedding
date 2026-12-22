@@ -68,3 +68,15 @@ Claude Code: `claude mcp add activlink -- python -m mcp_server` (with the env va
 ### Registration source
 
 Product assignment matches a device's client and `source` exactly against that client's rules. `register_devices` therefore stores each device under the tenant's own channel `Source` (read from its ClientKey record, e.g. `POS`) unless the caller passes a `source`; with no record value it falls back to `mcp`, for which a client must have assignment rules before cover options appear.
+
+### Written for end consumers
+
+The connector is meant to sit inside a manufacturer's or retailer's chat agent that talks to their customers, so what the tools return is worded for that:
+
+- The server instructions tell the agent to speak for the brand (`lookup_client`), keep to plain language, choose the locale itself, and never show ids, tokens, product codes, locale codes or tool names.
+- `preview_registration` returns a `summary_for_user` the customer can read and confirm, `missing_details` as questions to ask them, and `before_registering` as agent-only steps (e.g. verifying the mobile).
+- Every failure has a `customer_message` that is safe to say; `error` is for the agent only.
+- `get_cover_options` gives each option a `product_name`, `description` and `price_text` ("£48.99 one-off", "£4.49 a month (first payment £9.98)").
+- `register_devices` ends with a `summary_for_user` of what was registered and whether it is linked.
+- `lookup_client` returns only name, website, support and contact links and supported locales; logos, styling and settings stay out.
+- `clientkey` arguments are described as "leave empty": a credential is pinned to its client anyway.

@@ -63,8 +63,8 @@ def test_preview_writes_nothing_and_returns_summary_and_token():
 def test_preview_lists_missing_details():
     mcp, _ = build()
     out = call(mcp, "preview_registration", {"locale": "en_GB", "devices": [{"make": "Apple", "model": "X"}]})
-    assert "Device 1: purchase date" in out["missing_details"]
-    assert any(m.startswith("Customer name, email and phone") for m in out["missing_details"])
+    assert "Product 1: the date you bought it" in out["missing_details"]
+    assert any(m.startswith("Your name, email address and mobile number") for m in out["missing_details"])
 
 
 def test_register_without_a_token_is_refused_and_never_calls_the_api():
@@ -113,7 +113,7 @@ def test_gate_can_be_switched_off(monkeypatch):
 
 
 def paths(calls):
-    return [c.url.path for c in calls if c.url.path != "/auth/token"]
+    return [c.url.path for c in calls if c.url.path not in ("/auth/token", "/get-client")]  # /get-client: the tenant read
 
 
 def sent(calls, path):
@@ -186,6 +186,6 @@ def test_no_customer_means_not_linked_and_the_preview_says_so():
     mcp, calls = build()
     args = {"locale": "en_GB", "devices": [DEVICE]}
     prev = call(mcp, "preview_registration", args)
-    assert "NOT be linked" in prev["summary_for_user"]
+    assert "won't be linked" in prev["summary_for_user"]
     out = call(mcp, "register_devices", {**args, "confirmation_token": prev["confirmation_token"]})
     assert out["ok"] and "customer" not in out and paths(calls) == ["/device-register"]
