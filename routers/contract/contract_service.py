@@ -229,9 +229,13 @@ def create_contract(session: dict, customer_id: str) -> list[dict]:
     basket_id = meta.get("basket_id")
 
     # Billing model comes from the Stripe session mode / subscription, not metadata.
-    is_subscription = bool(session.get("subscription")) or session.get("mode") == "subscription"
+    # A `setup` session saved a card and took nothing: what it will bill on delivery is the
+    # `billing_mode` we put in its metadata when we created it.
+    deferred = session.get("mode") == "setup"
+    is_subscription = (bool(session.get("subscription")) or session.get("mode") == "subscription"
+                       or (deferred and meta.get("billing_mode") == "subscription"))
     billing = "MONTHLY" if is_subscription else "ONE_OFF"
-    paid = session.get("payment_status") == "paid"
+    paid = session.get("payment_status") == "paid" and not deferred
 
     # Load basket items (source of truth). Fall back to a single metadata-based
     # contract if the basket can't be loaded, so issuance never silently no-ops.
@@ -304,6 +308,13 @@ def create_contract(session: dict, customer_id: str) -> list[dict]:
             "stripe_session_id": session_id,
             "stripe_payment_intent_id": session.get("payment_intent"),
             "stripe_subscription_id": session.get("subscription"),
+            # Paid for on delivery: the card saved at checkout is charged then (see
+            # deferred_payment.py). Nothing has been taken, and none of the Stripe payment ids
+            # exist until it is.
+            "payment_deferred": deferred,
+            "stripe_setup_intent_id": session.get("setup_intent") if deferred else None,
+            "deferred_charge_name": (item.get("title") or item.get("name") or item.get("product_name")
+                                     or "") if deferred else None,
             "dedupe_key": dedupe_key,
             "document_url": None,
             "ipid_url": None,
@@ -336,8 +347,11 @@ def create_contract(session: dict, customer_id: str) -> list[dict]:
             print(f"[Contract] could not confirm service request for {doc['reference']}: {exc}",
                   file=sys.stderr)
 
+        if deferred:
+            # Nothing was charged: hold the contract until delivery, then charge and activate.
+            activate_unless_awaiting_delivery(doc, term_months)
         # One-off checkouts arrive already paid -> activate immediately.
-        if billing == "ONE_OFF" and paid:
+        elif billing == "ONE_OFF" and paid:
             _record_payment(doc, session_id, "INITIAL", amount=price, currency=currency)
             activate_unless_awaiting_delivery(doc, term_months)
 
@@ -382,7 +396,7 @@ def _awaiting_delivery(doc: dict) -> bool:
 
 def activate_unless_awaiting_delivery(doc: dict, term_months: int) -> bool:
     """Activate a paid contract, or hold it pending until delivery. True when it was activated."""
-    if _awaiting_delivery(doc):
+    if _awaiting_delivery(doc) or doc.get("payment_deferred"):
         contracts_collection.update_one(
             {"_id": doc["_id"]},
             {"$set": {"awaiting_delivery": True, "updated_at": _now()},
@@ -391,25 +405,33 @@ def activate_unless_awaiting_delivery(doc: dict, term_months: int) -> bool:
         # The delivery update may have landed between the check above and the hold: it would
         # have found nothing to release. Look again, and release it ourselves if so.
         if not _awaiting_delivery(doc):
-            device = devices_collection.find_one({"_id": ObjectId(str(doc["device_id"]))},
-                                                 {"registrationParameters": 1}) or {}
-            release_for_delivery(str(doc["device_id"]),
-                                 warranty_start_date(device.get("registrationParameters")))
-            return True
+            device = {}
+            if ObjectId.is_valid(str(doc.get("device_id") or "")):
+                device = devices_collection.find_one({"_id": ObjectId(str(doc["device_id"]))},
+                                                     {"registrationParameters": 1}) or {}
+            released = release_for_delivery(str(doc.get("device_id") or ""),
+                                            warranty_start_date(device.get("registrationParameters")))
+            return bool(released["activated"])
         return False
     activate(doc, term_months)
     return True
 
 
-def release_for_delivery(device_id: str, start_date: str | None = None) -> list[str]:
-    """Activate the paid contracts held for this device's delivery. Returns their references.
+def release_for_delivery(device_id: str, start_date: str | None = None) -> dict:
+    """Settle the contracts held for this device's delivery.
+
+    Returns `{"activated": [references], "payment_failed": [{"reference", "reason"}]}`.
 
     Cover starts on `start_date` (the device's warranty start date, `YYYY-MM-DD`), not on the day
     the retailer reports the delivery, so a late update does not shorten the customer's cover.
     Without a usable date it starts now.
 
+    A contract that was paid at checkout is activated. One whose payment was deferred (the card
+    was only saved) is charged first and activated only if the charge succeeds; if it does not,
+    it stays pending, marked `payment_failed`, and the next call for the device retries it.
+
     Each contract is claimed atomically first (`awaiting_delivery` true -> false), so concurrent
-    or repeated calls activate it once. A failed activation puts the hold back for a retry.
+    or repeated calls settle it once. A crash puts the hold back for a retry.
     """
     start = None
     if start_date:
@@ -417,19 +439,66 @@ def release_for_delivery(device_id: str, start_date: str | None = None) -> list[
             start = datetime.strptime(start_date.strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
         except ValueError:
             start = None
-    released: list[str] = []
+    result: dict = {"activated": [], "payment_failed": []}
+    tried: list = []  # a failed charge puts its hold back; do not retry it in the same call
     while True:
         doc = contracts_collection.find_one_and_update(
-            {"device_id": str(device_id), "status": "PENDING_ACTIVATION", "awaiting_delivery": True},
+            {"device_id": str(device_id), "status": "PENDING_ACTIVATION", "awaiting_delivery": True,
+             "_id": {"$nin": tried}},
             {"$set": {"awaiting_delivery": False, "updated_at": _now()}})
         if not doc:
-            return released
+            return result
+        tried.append(doc["_id"])
         try:
-            activate(doc, doc.get("term_months") or 12, start=start)
+            if doc.get("payment_deferred"):
+                failure = _charge_then_activate(doc, start)
+                if failure:
+                    result["payment_failed"].append({"reference": doc.get("reference"), "reason": failure})
+                    continue
+            else:
+                activate(doc, doc.get("term_months") or 12, start=start)
         except Exception:
             contracts_collection.update_one({"_id": doc["_id"]}, {"$set": {"awaiting_delivery": True}})
             raise
-        released.append(doc.get("reference"))
+        result["activated"].append(doc.get("reference"))
+
+
+def _charge_then_activate(doc: dict, start: datetime | None) -> str | None:
+    """Charge a deferred contract's saved card, then activate it. None on success, else why not.
+
+    The attempt is counted before Stripe is called (its idempotency key), and a crash after a
+    successful charge is safe: the next attempt finds that charge and does not take it again.
+    """
+    from routers.contract import deferred_payment as dp
+
+    attempt = (contracts_collection.find_one_and_update(
+        {"_id": doc["_id"]}, {"$inc": {"payment_attempts": 1}}, return_document=True) or {}
+    ).get("payment_attempts", 1)
+    try:
+        taken = dp.charge_for_delivery(doc, attempt)
+    except dp.PaymentNotTaken as exc:
+        contracts_collection.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"awaiting_delivery": True, "payment_failed": True,
+                      "payment_failure_reason": exc.reason, "updated_at": _now()},
+             "$push": {"events": _event("PAYMENT_FAILED", {"reason": exc.reason, "attempt": attempt})}})
+        return exc.reason
+    payment = {
+        "stripe_event_id": None,
+        "stripe_object_id": taken.get("invoice") or taken.get("payment_intent"),
+        "kind": "INITIAL", "amount": taken.get("amount"), "currency": doc.get("currency"),
+        "status": "SUCCEEDED", "at": _now(),
+    }
+    # One write for the ids and the payment record, so an `invoice.paid` webhook for this
+    # subscription that races us either sees nothing yet or sees the payment and does nothing.
+    ids = {k: v for k, v in (("stripe_payment_intent_id", taken.get("payment_intent")),
+                             ("stripe_subscription_id", taken.get("subscription"))) if v}
+    contracts_collection.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {**ids, "payment_failed": False, "payment_failure_reason": None, "updated_at": _now()},
+         "$push": {"payments": payment}})
+    activate(doc, doc.get("term_months") or 12, start=start)
+    return None
 
 
 def activate(doc: dict, term_months: int, start: datetime | None = None) -> None:

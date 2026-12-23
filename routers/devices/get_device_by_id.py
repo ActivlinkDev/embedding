@@ -143,10 +143,16 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
     dates are recalculated from the resulting start date. A start date that was supplied
     explicitly at registration is never moved: only `deliveryDate` is recorded.
 
-    Contracts that were paid for while the device was registered as `delivery_pending` are held
-    in `PENDING_ACTIVATION`; this call activates them, with their term running from the warranty start date (not from the day of this call) and lists them in
-    `contracts_activated`. Quotes already generated and active contracts are not changed. A cover quote cached for
-    the device's landing page is discarded, so the next "Get cover" prices from the new start date.
+    Contracts held for this device's delivery (it was registered `delivery_pending`) are settled
+    by this call. One that was paid at checkout is activated, with its term running from the
+    warranty start date, not from the day of this call. One whose payment was deferred (checkout
+    only saved the card) has that card charged now, for the contract's own stored price, and is
+    activated only if the charge succeeds. Activated contracts are listed in
+    `contracts_activated`. A charge can fail: the card may be declined or expired, or the bank may
+    need the customer to approve it. That contract stays pending and is listed with a reason in
+    `contracts_payment_failed`; calling this again for the device retries it. Quotes already
+    generated and active contracts are not changed. A cover quote cached for the device's landing
+    page is discarded, so the next "Get cover" prices from the new start date.
 
     **Tenant-scoped**: a caller pinned to a ClientKey can only update that client's devices.
     """
@@ -192,10 +198,13 @@ def set_delivery_date(body: DeliveryDateRequest, scope: Optional[str] = Depends(
         raise HTTPException(status_code=404, detail="Device not found")
     # Cover that was paid for while the device awaited delivery starts now.
     from routers.contract.contract_service import release_for_delivery
-    activated = release_for_delivery(str(doc["_id"]), start)
+    released = release_for_delivery(str(doc["_id"]), start)
     return {
         "device_id": str(doc["_id"]),
-        "contracts_activated": activated,
+        "contracts_activated": released["activated"],
+        # Saved cards that could not be charged: those contracts stay pending. Calling this
+        # again for the device retries them once the customer has fixed their card.
+        "contracts_payment_failed": released["payment_failed"],
         "delivery_date": delivered.isoformat(),
         "warranty_start_date": start,
         "warranty_start_changed": changed,
