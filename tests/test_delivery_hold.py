@@ -184,6 +184,7 @@ def _stripe(monkeypatch, *, intent_status="succeeded", error=None):
         return MagicMock(id="pi_1", status=intent_status, amount_received=kw["amount"])
 
     monkeypatch.setattr(dp.stripe.PaymentIntent, "create", create)
+    monkeypatch.setattr(dp.stripe.Product, "create", lambda **kw: MagicMock(id="prod_" + kw["metadata"]["contract_id"][:4]))
     monkeypatch.setattr(dp.stripe.Subscription, "create",
                         lambda **kw: seen.update(sub=kw) or MagicMock(id="sub_1", status="active", latest_invoice="in_1"))
     return seen
@@ -204,6 +205,10 @@ def test_monthly_starts_a_subscription_with_the_opening_payment_first(monkeypatc
     sub = seen["sub"]
     assert sub["items"][0]["price_data"]["unit_amount"] == 4999 and sub["payment_behavior"] == "error_if_incomplete"
     assert sub["add_invoice_items"][0]["price_data"]["unit_amount"] == 1999 and "trial_end" in sub
+    # Subscription prices name an existing Product; they cannot create one inline.
+    assert sub["items"][0]["price_data"]["product"].startswith("prod_")
+    assert "product_data" not in sub["items"][0]["price_data"]
+    assert "product_data" not in sub["add_invoice_items"][0]["price_data"]
     assert taken["subscription"] == "sub_1" and taken["invoice"] == "in_1" and taken["amount"] == 19.99
     seen.clear()
     dp.charge_for_delivery(_deferred("MONTHLY"), attempt=1)

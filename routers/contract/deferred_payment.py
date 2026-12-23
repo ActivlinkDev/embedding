@@ -84,17 +84,23 @@ def charge_for_delivery(doc: dict, attempt: int) -> dict:
         key = f"deferred-{contract_id}-{attempt}"
 
         if doc.get("billing") == "MONTHLY":
+            # A subscription's price_data takes an existing Product, not product_data as Checkout
+            # does. One Product per contract (idempotent on the contract, so retries reuse it).
+            product = stripe.Product.create(
+                name=name, metadata={"contract_id": contract_id}, idempotency_key=f"deferred-product-{contract_id}")
             params: dict[str, Any] = dict(
                 customer=customer, default_payment_method=payment_method, off_session=True,
                 payment_behavior="error_if_incomplete", metadata=metadata,
-                items=[{"price_data": {"currency": currency, "product_data": {"name": name},
+                items=[{"price_data": {"currency": currency, "product": product.id,
                                        "unit_amount": price, "recurring": {"interval": "month"}}}],
                 idempotency_key=key)
             initial = _pence(doc.get("initial_price"))
             if initial > 0:
+                opening = stripe.Product.create(
+                    name=f"{name} — initial payment (includes first month)",
+                    metadata={"contract_id": contract_id}, idempotency_key=f"deferred-opening-{contract_id}")
                 params["add_invoice_items"] = [{"price_data": {
-                    "currency": currency, "unit_amount": initial,
-                    "product_data": {"name": f"{name} — initial payment (includes first month)"}}, "quantity": 1}]
+                    "currency": currency, "unit_amount": initial, "product": opening.id}, "quantity": 1}]
                 params["trial_end"] = first_recurring_charge_at()
             subscription = stripe.Subscription.create(**params)
             if subscription.status not in ("active", "trialing"):
