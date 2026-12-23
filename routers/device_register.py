@@ -4,7 +4,7 @@ from typing import Optional, List, Any
 from utils.api_docs import error, json_response, secured
 from utils.dependencies import verify_token
 from utils.cloud_id import new_cloud_id
-from utils.warranty import manufacturer_warranty
+from utils.warranty import manufacturer_warranty, warranty_start_date
 from routers.sku.catalog_dependencies import catalog
 from routers.sku.category_validation import validate_category
 from utils.category_tree import loaded as taxonomy_loaded
@@ -111,6 +111,36 @@ class UniqueParametersModel(BaseModel):
             "device with `skuStatus: \"error\"` — the rest of the batch still registers."
         ),
         examples=["2025-05-01"],
+    )
+    delivery_date: Optional[str] = Field(
+        "",
+        description=(
+            "Date the product was delivered, **`YYYY-MM-DD`**. When it is later than "
+            "`purchase_date` (and no `warranty_start_date` is given) cover starts from it. It can "
+            "also be added later with `PATCH /devices/delivery-date`. "
+            "Any other format fails that device only."
+        ),
+        examples=["2025-05-03"],
+    )
+    warranty_start_date: Optional[str] = Field(
+        "",
+        description=(
+            "Date the cover starts from, **`YYYY-MM-DD`**. Cover offers, product age and the "
+            "manufacturer parts/labour expiry dates all run from this date. Defaults to "
+            "`delivery_date` when that is later than `purchase_date` (a retailer's cover normally "
+            "starts at delivery), otherwise `purchase_date` (an OEM's). Any other format fails that device only."
+        ),
+        examples=["2025-05-03"],
+    )
+    delivery_pending: Optional[bool] = Field(
+        False,
+        description=(
+            "`true` when the product has not been delivered yet. Cover bought for this device is "
+            "paid for but stays `PENDING_ACTIVATION` until the retailer records the delivery with "
+            "`PATCH /devices/delivery-date`, which activates it. Ignored when `delivery_date` is "
+            "given. Omitted or `false`: cover activates on payment, as before."
+        ),
+        examples=[True],
     )
     price: Optional[float] = Field(
         0,
@@ -415,10 +445,15 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
             })
             continue
 
-        if unique.purchase_date and not validate_purchase_date(unique.purchase_date):
+        bad_date = next(
+            ((label, value) for label, value in (
+                ("purchase date", unique.purchase_date), ("delivery date", unique.delivery_date),
+                ("warranty start date", unique.warranty_start_date)) if value and not validate_purchase_date(value)),
+            None)
+        if bad_date:
             inserted.append({
                 "skuStatus": "error",
-                "detail": "Invalid purchase date format. Should be YYYY-MM-DD (e.g. 2025-05-01).",
+                "detail": f"Invalid {bad_date[0]} format. Should be YYYY-MM-DD (e.g. 2025-05-01).",
                 "Identifiers": ids.dict(),
                 "Unique_Parameters": unique.dict(),
                 "registeredAt": datetime.utcnow().isoformat() + "Z"
@@ -514,6 +549,13 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
 
         registration_parameters = {
             "purchaseDate": unique.purchase_date or "",
+            "deliveryDate": unique.delivery_date or "",
+            "deliveryPending": bool(unique.delivery_pending) and not unique.delivery_date,
+            # Cover runs from here, not from the purchase date: see utils.warranty. A defaulted
+            # value is flagged so it follows the delivery date if one is added later.
+            "warrantyStartDate": unique.warranty_start_date or warranty_start_date(
+                {"purchaseDate": unique.purchase_date, "deliveryDate": unique.delivery_date}),
+            "warrantyStartDefaulted": not unique.warranty_start_date,
             "price": price,
             "currency": locale_doc.get("currency", ""),   # currency comes from Locale_Params
             "clientRef": unique.client_ref or "",
@@ -596,7 +638,7 @@ def device_register(payload: SimpleRegisterRequest, _: None = Depends(verify_tok
             # Manufacturer parts / labour warranty expiry, each purchase date + its length.
             # Null where the purchase date or the length is unknown.
             "manufacturerWarranty": manufacturer_warranty(
-                registration_parameters["purchaseDate"],
+                warranty_start_date(registration_parameters),
                 identifiers.get("gteeParts"), identifiers.get("gteeLabour")),
             "customSkuId": customsku_id,
             "masterSkuId": mastersku_id,

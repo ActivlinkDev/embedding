@@ -26,6 +26,10 @@ def _serialize(doc: dict) -> dict:
     doc["id"] = str(doc.pop("_id"))
     if doc.get("order_id") is not None:
         doc["order_id"] = str(doc["order_id"])
+    # Paid for but held until the retailer records the delivery date: `status` stays
+    # PENDING_ACTIVATION; this says why, so a UI can show "Pending, awaiting delivery".
+    if doc.get("status") == "PENDING_ACTIVATION" and doc.get("awaiting_delivery"):
+        doc["status_detail"] = "AWAITING_DELIVERY"
     return doc
 
 

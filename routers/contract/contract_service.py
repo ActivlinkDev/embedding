@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from bson import ObjectId
 from bson.errors import InvalidId
 from utils.mongo import require_client
+from utils.warranty import warranty_start_date
 
 
 def _add_months(dt: datetime, months: int) -> datetime:
@@ -31,6 +32,7 @@ contracts_collection = db["Contracts"]
 orders_collection = db["ContractOrders"]
 counters_collection = db["Counters"]
 basket_collection = db["Basket_Quotes"]
+devices_collection = db["Devices"]
 
 # --- status model -----------------------------------------------------------
 STATUSES = ("PENDING_ACTIVATION", "ACTIVE", "EXPIRED", "CANCELLED", "RENEWED", "VOID")
@@ -337,7 +339,7 @@ def create_contract(session: dict, customer_id: str) -> list[dict]:
         # One-off checkouts arrive already paid -> activate immediately.
         if billing == "ONE_OFF" and paid:
             _record_payment(doc, session_id, "INITIAL", amount=price, currency=currency)
-            activate(doc, term_months)
+            activate_unless_awaiting_delivery(doc, term_months)
 
         out.append(contracts_collection.find_one({"_id": result.inserted_id}))
 
@@ -362,8 +364,76 @@ def _apply(doc: dict, new_status: str, event: dict, extra: dict | None = None) -
         _refresh_order(doc["order_id"])
 
 
-def activate(doc: dict, term_months: int) -> None:
-    start = _now()
+def _awaiting_delivery(doc: dict) -> bool:
+    """True when the contract's device was registered as awaiting delivery and has none recorded.
+
+    Opt-in per device (`registrationParameters.deliveryPending`, set at registration): cover
+    that is paid for stays PENDING_ACTIVATION until the retailer records the delivery date
+    (`PATCH /devices/delivery-date`), which calls `release_for_delivery`. A device that was not
+    registered as awaiting delivery activates on payment exactly as before.
+    """
+    device_id = doc.get("device_id")
+    if not device_id or not ObjectId.is_valid(str(device_id)):
+        return False
+    device = devices_collection.find_one({"_id": ObjectId(str(device_id))}, {"registrationParameters": 1})
+    params = (device or {}).get("registrationParameters") or {}
+    return bool(params.get("deliveryPending")) and not params.get("deliveryDate")
+
+
+def activate_unless_awaiting_delivery(doc: dict, term_months: int) -> bool:
+    """Activate a paid contract, or hold it pending until delivery. True when it was activated."""
+    if _awaiting_delivery(doc):
+        contracts_collection.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"awaiting_delivery": True, "updated_at": _now()},
+             "$push": {"events": _event("AWAITING_DELIVERY")}})
+        doc["awaiting_delivery"] = True
+        # The delivery update may have landed between the check above and the hold: it would
+        # have found nothing to release. Look again, and release it ourselves if so.
+        if not _awaiting_delivery(doc):
+            device = devices_collection.find_one({"_id": ObjectId(str(doc["device_id"]))},
+                                                 {"registrationParameters": 1}) or {}
+            release_for_delivery(str(doc["device_id"]),
+                                 warranty_start_date(device.get("registrationParameters")))
+            return True
+        return False
+    activate(doc, term_months)
+    return True
+
+
+def release_for_delivery(device_id: str, start_date: str | None = None) -> list[str]:
+    """Activate the paid contracts held for this device's delivery. Returns their references.
+
+    Cover starts on `start_date` (the device's warranty start date, `YYYY-MM-DD`), not on the day
+    the retailer reports the delivery, so a late update does not shorten the customer's cover.
+    Without a usable date it starts now.
+
+    Each contract is claimed atomically first (`awaiting_delivery` true -> false), so concurrent
+    or repeated calls activate it once. A failed activation puts the hold back for a retry.
+    """
+    start = None
+    if start_date:
+        try:
+            start = datetime.strptime(start_date.strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            start = None
+    released: list[str] = []
+    while True:
+        doc = contracts_collection.find_one_and_update(
+            {"device_id": str(device_id), "status": "PENDING_ACTIVATION", "awaiting_delivery": True},
+            {"$set": {"awaiting_delivery": False, "updated_at": _now()}})
+        if not doc:
+            return released
+        try:
+            activate(doc, doc.get("term_months") or 12, start=start)
+        except Exception:
+            contracts_collection.update_one({"_id": doc["_id"]}, {"$set": {"awaiting_delivery": True}})
+            raise
+        released.append(doc.get("reference"))
+
+
+def activate(doc: dict, term_months: int, start: datetime | None = None) -> None:
+    start = start or _now()
     end = _add_months(start, term_months)
     _apply(doc, "ACTIVE", _event("ACTIVATED", {"term_months": term_months}),
            extra={"start_date": start, "end_date": end, "term_months": term_months})
@@ -513,7 +583,7 @@ def handle_invoice_paid(invoice: dict, stripe_event_id: str | None = None) -> li
         for doc in pending:
             _record_payment(doc, invoice_id, "INITIAL", _first_payment(doc),
                             doc.get("currency") or currency, stripe_event_id=stripe_event_id)
-            activate(doc, doc.get("term_months") or 12)
+            activate_unless_awaiting_delivery(doc, doc.get("term_months") or 12)
             affected.append(contracts_collection.find_one({"_id": doc["_id"]}))
 
     elif reason == "subscription_cycle":
