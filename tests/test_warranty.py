@@ -100,7 +100,7 @@ def _patch_setup(monkeypatch, params, *, explicit=False):
     monkeypatch.setattr(route, "devices_collection", devices)
     monkeypatch.setattr(route, "client_id_for_key", lambda key: "AO" if key == "AO12345" else None)
     from routers.contract import contract_service
-    monkeypatch.setattr(contract_service, "release_for_delivery", lambda device_id, start=None: [])
+    monkeypatch.setattr(contract_service, "release_for_delivery", lambda device_id, start=None: {"activated": [], "payment_failed": []})
     return route, devices, str(doc["_id"])
 
 

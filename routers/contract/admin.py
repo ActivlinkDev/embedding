@@ -29,7 +29,8 @@ def _serialize(doc: dict) -> dict:
     # Paid for but held until the retailer records the delivery date: `status` stays
     # PENDING_ACTIVATION; this says why, so a UI can show "Pending, awaiting delivery".
     if doc.get("status") == "PENDING_ACTIVATION" and doc.get("awaiting_delivery"):
-        doc["status_detail"] = "AWAITING_DELIVERY"
+        # A deferred contract whose saved card could not be charged says so; it is still held.
+        doc["status_detail"] = "PAYMENT_FAILED" if doc.get("payment_failed") else "AWAITING_DELIVERY"
     return doc
 
 

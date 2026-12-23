@@ -180,6 +180,14 @@ class CheckoutSessionRequest(BaseModel):
         examples=["hosted_page"],
     )
 
+    defer_payment: bool = Field(
+        default=False,
+        description=(
+            "Take **no payment** now: Checkout only saves the customer's card (`setup` mode) and "
+            "the real charge is made later, when the product is delivered. `mode` still says what "
+            "will be charged then (`payment` or `subscription`). Promotion codes are not offered."
+        ),
+    )
     initial_amount: Optional[int] = Field(
         default=None,
         gt=0,
@@ -420,7 +428,19 @@ def generate_checkout_session(request: CheckoutSessionRequest):
             "metadata": {**(request.metadata or {}), "internal_reference": request.internal_reference},
             "locale": request.locale if request.locale else None
         }
-        if request.mode == ModeEnum.subscription and request.initial_amount:
+        if request.defer_payment:
+            # Save the card now, charge on delivery. The webhook sees a `setup` session; what it
+            # will eventually bill is recorded in the metadata and the basket snapshot.
+            session_params.pop("line_items")
+            session_params.pop("allow_promotion_codes")
+            session_params["mode"] = "setup"
+            session_params["currency"] = request.currency
+            session_params["customer_creation"] = "always"
+            session_params["metadata"]["deferred_payment"] = "true"
+            session_params["metadata"]["billing_mode"] = request.mode.value
+            session_params["setup_intent_data"] = {"metadata": {
+                "internal_reference": request.internal_reference, "deferred_payment": "true"}}
+        elif request.mode == ModeEnum.subscription and request.initial_amount:
             # Month 1 is paid for by the opening payment, so the first monthly charge is
             # the same day next month. A trial defers the recurring line; the one-off line
             # is still charged now, on the subscription's first invoice.
@@ -451,6 +471,8 @@ def generate_checkout_session(request: CheckoutSessionRequest):
                 session_params["customer"] = _resolve_stripe_customer_id(
                     request.customer_email, customer_phone
                 )
+                # A resolved Customer already exists, so Checkout must not create another.
+                session_params.pop("customer_creation", None)
             except stripe.error.StripeError as ce:
                 # Don't block checkout if customer lookup/creation fails;
                 # fall back to plain email pre-fill below.

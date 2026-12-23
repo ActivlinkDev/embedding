@@ -22,6 +22,7 @@ router = APIRouter(tags=["Basket"])
 client = require_client()
 db = client["Activlink"]
 basket_collection = db["Basket_Quotes"]
+devices_collection = db["Devices"]
 
 
 class BasketPaymentRequest(BaseModel):
@@ -99,6 +100,44 @@ class BasketPaymentRequest(BaseModel):
 
 def _extract_currency(items: list[dict[str, Any]]) -> str:
     return basket_currency(items).lower()
+
+
+def _items_pence(items: list[dict[str, Any]]) -> int:
+    """What the lines add up to, in minor units: what the contracts will record as their prices."""
+    total = 0
+    for it in items:
+        pence = (it or {}).get("rounded_price_pence")
+        if isinstance(pence, bool) or not isinstance(pence, (int, float)):
+            price = (it or {}).get("rounded_price")
+            pence = round(float(price) * 100) if isinstance(price, (int, float)) and not isinstance(price, bool) else 0
+        total += int(pence)
+    return total
+
+
+def _awaiting_delivery(items: list[dict[str, Any]]) -> bool:
+    """True when every line is for a device registered as awaiting delivery (no payment is taken
+    now: the card is saved and charged on delivery). Mixed baskets are refused, as with billing
+    modes, because one Checkout Session either charges now or saves a card for later."""
+    states = []
+    for it in items:
+        device_id = (it or {}).get("deviceId")
+        awaiting = False
+        if device_id and ObjectId.is_valid(str(device_id)):
+            device = devices_collection.find_one({"_id": ObjectId(str(device_id))}, {"registrationParameters": 1})
+            params = (device or {}).get("registrationParameters") or {}
+            awaiting = bool(params.get("deliveryPending")) and not params.get("deliveryDate")
+        states.append(awaiting)
+    if not any(states):
+        return False
+    if not all(states):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The basket mixes devices that are awaiting delivery with devices that are not. "
+                "The first are paid for on delivery, the others now; check them out separately."
+            ),
+        )
+    return True
 
 
 def _initial_amount(items: list[dict[str, Any]], mode: str) -> Optional[int]:
@@ -317,6 +356,18 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         mode_enum = ModeEnum.payment
     # Charged at checkout and covering month 1; `amount_minor` is billed from month 2.
     initial_amount = _initial_amount(items, mode_enum.value)
+    # Devices awaiting delivery are paid for on delivery: checkout only saves the card.
+    deferred = _awaiting_delivery(items)
+    if deferred:
+        # The delivery charge is each contract's own price. A basket-level discount would make
+        # the lines add up to more than the total the customer was shown, so refuse it rather
+        # than charge more than that total later.
+        if _items_pence(items) != int(amount_minor):
+            raise HTTPException(
+                status_code=409,
+                detail=("This basket has a discount applied across its lines, which cannot yet be "
+                        "combined with paying on delivery. Remove the discount or check out the lines separately."),
+            )
 
     # 4) Build request for Stripe
     best_rule = basket.get("best_rule") or {}
@@ -349,6 +400,7 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         customer_email=req.email if req.email else None,
         customer_phone=req.customer_phone if req.customer_phone else None,
         ui_mode=req.ui_mode,
+        defer_payment=deferred,
     )
 
     # 5) Only one open session per basket: two open sessions could both be paid, charging the
@@ -376,6 +428,8 @@ def create_basket_payment_session(req: BasketPaymentRequest, _: None = Depends(v
         "initial_amount": initial_amount,
         "currency": currency,
         "mode": mode_enum.value,
+        # Checkout only saves the card; each contract is charged on delivery.
+        "deferred": deferred,
         "created_at": datetime.now(timezone.utc),
     }
     written = basket_collection.update_one(

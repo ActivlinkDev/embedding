@@ -60,6 +60,9 @@ def checkout(monkeypatch):
     baskets = Baskets(doc)
     monkeypatch.setattr(payment, "basket_collection", baskets)
     monkeypatch.setattr(basket_router, "basket_collection", baskets)
+    devices = MagicMock()
+    devices.find_one.return_value = None  # no device awaiting delivery: pay now, as before
+    monkeypatch.setattr(payment, "devices_collection", devices)
     expired, created = [], []
 
     def fake_checkout(req):
