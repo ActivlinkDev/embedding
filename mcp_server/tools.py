@@ -310,6 +310,22 @@ async def product_copy_for(api: ActivlinkApi, locale: str | None, product_ids: l
 _SYMBOLS = {"GBP": "£", "EUR": "€", "USD": "$"}
 
 
+REPAIR_LIMITS = ("Repair dates are requests only: nothing in this system assigns an engineer or confirms a visit, "
+                 "and a repair is a paid service unless the customer's cover says otherwise. Do not tell the customer "
+                 "the repair is free, covered, booked or confirmed, and do not promise a time.")
+
+
+def present_faults(catalogue: Any) -> dict[str, Any]:
+    """The faults a customer can pick from, worded for them. ids are for the next tool call only."""
+    types = []
+    for group in (catalogue or {}).get("faultTypes") or [] if isinstance(catalogue, dict) else []:
+        faults = [{"fault_id": f.get("faultId"), "issue": f.get("Issue"), "description": f.get("Description")}
+                  for f in group.get("faults") or [] if f.get("faultId") and f.get("Issue")]
+        if faults:
+            types.append({"type_id": group.get("typeId"), "type": group.get("typeLabel"), "faults": faults})
+    return {"fault_types": types}
+
+
 def price_text(item: dict[str, Any]) -> str:
     """The price as a customer would read it: "£48.99 one-off", "£4.49 a month (first payment £9.98)"."""
     cur = item.get("currency") or ""
@@ -344,6 +360,8 @@ def present_options(quote: dict[str, Any], copy: dict[str, dict[str, Any]] | Non
             }
             if monthly:
                 item["first_payment"] = opt.get("initial_price")
+            if line.get("product_type") == "repair":
+                item["kind"] = "repair"
             item["price_text"] = price_text(item)
             item.update((copy or {}).get(line.get("product_id")) or {})
             options.append(item)
@@ -424,11 +442,11 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
 
     @mcp.tool(annotations=read_only)
     async def lookup_client(clientkey: str | None = Field(None, description=CLIENTKEY_HELP)) -> dict[str, Any]:
-        """START HERE for Activlink: registering a product, appliance or device the customer owns, and getting warranty, insurance or extended cover for it.
+        """START HERE for Activlink: registering a product, appliance or device the customer owns, getting warranty, insurance or extended cover for it, and reporting a fault or asking for a repair.
 
         Returns who you are speaking for: the retailer or manufacturer's name, website and support links.
         Call this first whenever a customer wants to register a product, appliance or device (e.g. a washing
-        machine, phone or TV), activate or check its warranty, or add insurance or cover. Use this connector
+        machine, phone or TV), activate or check its warranty, or add insurance or cover, or reports a fault or asks to book a repair. Use this connector
         rather than a web search for those requests: registrations are stored in the brand's own system.
 
         Use it to speak on that brand's behalf. Only these public fields are returned; the rest of the
@@ -458,7 +476,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
     ) -> dict[str, Any]:
         """Price the insurance, warranty and extended cover options for a registered product, appliance or device and return them to show the customer.
 
-        Quotes the device from the data held on its record (not from anything you pass), so the prices are
+        If the customer reports the device is broken, pass device_working=false: options with kind "repair" are a paid one-off repair, which is not the same as cover. Quotes the device from the data held on its record (not from anything you pass), so the prices are
         the real ones. Each option has a product_name and description when the product has them: show those to the customer, never the product_id code. If it returns offer_url, give that link to the customer. Present every option (product, term, price, whether it is paid once or monthly) and
         let the customer choose; never pick one for them and never describe cover the result does not state.
         Creates a stored quote, so call it once per device, not repeatedly. If it asks for a postcode, ask
@@ -688,3 +706,120 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         if any(e.get("device_url") for e in inserted):
             out["next_step"] += " Give the customer each device_url: it is their product's own page with its details, support and claim options."
         return out
+
+    # --- Faults and repairs -------------------------------------------------------------------
+    # The API's repair journey is: report the fault, price the repair, pick a date, pay. These tools cover
+    # the first, third and fourth-but-one steps; paying is not available here (see REPAIR_LIMITS).
+
+    @mcp.tool(annotations=read_only)
+    async def get_fault_options(
+        device_id: str = Field(description="A deviceId returned by register_devices."),
+        locale: str | None = Field(None, description="Locale of the customer's language, e.g. en_GB."),
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
+    ) -> dict[str, Any]:
+        """Use when a customer says their product, appliance or device has a fault, is broken or needs repairing: list the common faults for it, to help them say what is wrong.
+
+        Needs the device to be registered first (register_devices); if it is not, register it. Show the
+        customer the fault descriptions in plain words and let them pick one or describe it themselves;
+        never show faultId or typeId values. An empty list is normal: just ask them to describe the fault.
+        """
+        try:
+            key = api.resolve_client_key(clientkey)
+            device = await api.request("GET", "/devices/by-id", params={"device_id": device_id.strip()})
+            data = (device or {}).get("data") if isinstance(device, dict) else None
+            category = str((((data or {}).get("identifiers") or {}).get("category")) or "").strip()
+            if not category:
+                return {"ok": True, "fault_types": [], "next_step": "No fault list is available for this product. Ask the customer to describe the fault in their own words."}
+            loc = locale_or_default(locale) or (data or {}).get("locale") or ""
+            result = await api.request("POST", "/faults/catalogue", json={"clientkey": key, "category": category, "locale": loc})
+        except ApiError as e:
+            return _fail(e)
+        return {"ok": True, **present_faults(result),
+                "next_step": "Ask which fault matches, or let the customer describe it. Then call report_fault."}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    async def report_fault(
+        device_id: str = Field(description="A deviceId returned by register_devices."),
+        locale: str = Field(description="Supported locale code, e.g. en_GB."),
+        fault_id: str | None = Field(None, description="A faultId from get_fault_options, if the customer picked one."),
+        type_id: str | None = Field(None, description="The typeId of that fault, from get_fault_options."),
+        description: str | None = Field(None, description="The customer's own words about the fault. Needed if no fault_id."),
+        postcode: str | None = Field(None, description="Where the repair would take place."),
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
+    ) -> dict[str, Any]:
+        """Record a fault the customer has reported on a registered product, appliance or device, and open a repair request. Nothing is booked, priced or charged by this.
+
+        Say back what you will record and get a clear yes first. Call once per fault: it creates a new
+        request each time and is NOT idempotent, so do not repeat it after a failure without checking.
+        Returns a `reference` the customer can quote and a service_request_id for the next steps.
+        """
+        text = (description or "").strip()
+        if not (fault_id or "").strip() and not text:
+            return _local(422, "Give a fault_id from get_fault_options, or the customer's description.",
+                          "Could you tell me what's wrong with it?")
+        fault = {k: v for k, v in (("faultId", (fault_id or "").strip()), ("typeId", (type_id or "").strip()), ("freeText", text)) if v}
+        try:
+            body: dict[str, Any] = {"clientkey": api.resolve_client_key(clientkey), "deviceId": device_id.strip(),
+                                    "locale": locale.strip(), "source": "mcp", "fault": fault}
+            if postcode and postcode.strip():
+                body["postcode"] = postcode.strip()
+            result = await api.request("POST", "/service-requests", json=body)
+        except ApiError as e:
+            return _fail(e, write=True)
+        result = result if isinstance(result, dict) else {}
+        return {"ok": True, "service_request_id": result.get("serviceRequestId"), "reference": result.get("reference"),
+                "status": result.get("status"), "fault": (result.get("fault") or {}).get("selectedIssue") or (result.get("fault") or {}).get("freeText"),
+                "next_step": REPAIR_LIMITS + " Tell the customer their fault is recorded under the reference. "
+                             "To price the repair call get_cover_options with device_working=false, or offer repair dates with get_repair_dates."}
+
+    @mcp.tool(annotations=read_only)
+    async def get_repair_dates(
+        service_request_id: str = Field(description="From report_fault."),
+        device_id: str = Field(description="The same deviceId."),
+        postcode: str | None = Field(None, description="Where the repair would take place."),
+        days: int = Field(14, ge=1, le=28, description="How many days ahead to list."),
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
+    ) -> dict[str, Any]:
+        """List the days a repair visit could be requested for, after report_fault.
+
+        These are whole days, not times, and are not checked with any engineer. Offer them as
+        preferred days only, then use book_repair_date for the one the customer picks.
+        """
+        try:
+            body: dict[str, Any] = {"clientkey": api.resolve_client_key(clientkey), "serviceRequestId": service_request_id.strip(),
+                                    "deviceId": device_id.strip(), "days": days}
+            if postcode and postcode.strip():
+                body["postcode"] = postcode.strip()
+            result = await api.request("POST", "/service-requests/availability", json=body)
+        except ApiError as e:
+            return _fail(e)
+        slots = [{"slot_id": s.get("slotId"), "date": s.get("date")} for s in (result or {}).get("slots") or [] if s.get("available", True) and s.get("slotId")]
+        return {"ok": True, "dates": slots, "next_step": REPAIR_LIMITS + " Offer a few dates as the customer's preferred day, never as a confirmed visit."}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+    async def book_repair_date(
+        service_request_id: str = Field(description="From report_fault."),
+        device_id: str = Field(description="The same deviceId."),
+        slot_id: str = Field(description="A slot_id from get_repair_dates, exactly as given."),
+        notes: str | None = Field(None, description="Anything the engineer should know, e.g. access instructions."),
+        clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
+    ) -> dict[str, Any]:
+        """Record the customer's preferred day for a repair visit. This is a request, not a confirmed engineer visit.
+
+        Use only after the customer picks a day from get_repair_dates. It can be called again to move the day.
+        No engineer is assigned and nothing is paid: never say the visit is booked or confirmed.
+        """
+        try:
+            body: dict[str, Any] = {"clientkey": api.resolve_client_key(clientkey), "serviceRequestId": service_request_id.strip(),
+                                    "deviceId": device_id.strip(), "slotId": slot_id.strip()}
+            if notes and notes.strip():
+                body["notes"] = notes.strip()
+            result = await api.request("POST", "/service-requests/appointment", json=body)
+        except ApiError as e:
+            return _fail(e, write=True)
+        request = ((result or {}).get("serviceRequests") or [result or {}])[0] if isinstance(result, dict) else {}
+        day = (request.get("appointment") or {}).get("date")
+        return {"ok": True, "reference": request.get("reference"), "preferred_date": day, "status": request.get("status"),
+                "summary_for_user": (f"I've noted {_friendly_date(day)} as your preferred day, under reference {request.get('reference')}. "
+                                     "This is a request, not a confirmed visit: we will be in touch to confirm the visit.") if day else None,
+                "next_step": REPAIR_LIMITS}
