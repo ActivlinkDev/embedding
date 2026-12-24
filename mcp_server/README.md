@@ -15,6 +15,10 @@ checks and tenant pinning exactly as the frontend's do.
 | `preview_registration` | read-only | none: validates, returns a summary and a `confirmation_token` |
 | `get_cover_options` | writes a quote | `GET /devices/by-id`, `POST /embedded_quote` |
 | `register_devices` | **write, not idempotent** | `POST /device-register`, then `/get-or-create-customer` and `/pair-customer-devices` when a customer is given; needs the preview's token |
+| `get_fault_options` | read | `GET /devices/by-id`, `POST /faults/catalogue` |
+| `report_fault` | **write, not idempotent** | `POST /service-requests` |
+| `get_repair_dates` | read | `POST /service-requests/availability` |
+| `book_repair_date` | write (moves the date if repeated) | `POST /service-requests/appointment` |
 
 ## Authentication: the existing ServiceClient security
 
@@ -81,3 +85,10 @@ The connector is meant to sit inside a manufacturer's or retailer's chat agent t
 - `lookup_client` returns only name, website, support and contact links and supported locales; logos, styling and settings stay out.
 - `clientkey` arguments are described as "leave empty": a credential is pinned to its client anyway.
 - After a registration, each newly stored device carries a `device_url`: the customer's own page for that product, `<redirect_base_url>/d/<cloudId>`. It needs the `cloudId` that `/device-register` returns and an https `redirect_base_url` on the tenant; without either there is no link.
+
+### Faults and repairs (what it can and cannot promise)
+
+A customer who reports a fault is taken through `get_fault_options`, `report_fault`, `get_cover_options` with `device_working=false` (repair prices come back with `kind: "repair"`), then `get_repair_dates` and `book_repair_date`.
+
+- The only availability provider is `static`: every day from tomorrow is offered and no engineer or repairer is told. So `book_repair_date` records a **preferred day** and every result says so; the agent must not say a visit is booked or confirmed.
+- A repair is a paid one-off product (`productType: repair` on the client's assignment rule). In the API it becomes `CONFIRMED` only after the basket line carrying `service_request_id` is paid through Stripe. The MCP tools cannot create that basket line, and `offer_url` does not carry the service request, so **paying for a repair is not possible from the connector yet**. The tool text tells the agent not to call a repair free or covered.
