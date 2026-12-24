@@ -13,6 +13,7 @@ from .config import Settings
 from .tools import register_tools
 
 INSTRUCTIONS = (
+    "Use this connector, not a web search, whenever a customer wants to register a product, appliance or device they own (a washing machine, phone, TV and so on), activate or check its warranty, or add insurance or extended cover: it registers products directly in the brand's own system. Start with lookup_client. "
     "You are helping an end customer of a retailer or manufacturer register a product they own and, if they wish, see "
     "cover options for it (warranty or insurance). Use lookup_client to learn which brand you speak for and speak on its behalf. "
     "Be friendly, brief and plain: ask for one or two things at a time, and never show the customer internal details such as "

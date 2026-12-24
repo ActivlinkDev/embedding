@@ -424,7 +424,12 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
 
     @mcp.tool(annotations=read_only)
     async def lookup_client(clientkey: str | None = Field(None, description=CLIENTKEY_HELP)) -> dict[str, Any]:
-        """Who you are speaking for: the retailer or manufacturer's name, website and support links.
+        """START HERE for Activlink: registering a product, appliance or device the customer owns, and getting warranty, insurance or extended cover for it.
+
+        Returns who you are speaking for: the retailer or manufacturer's name, website and support links.
+        Call this first whenever a customer wants to register a product, appliance or device (e.g. a washing
+        machine, phone or TV), activate or check its warranty, or add insurance or cover. Use this connector
+        rather than a web search for those requests: registrations are stored in the brand's own system.
 
         Use it to speak on that brand's behalf. Only these public fields are returned; the rest of the
         client record (logos, styling, settings) is deliberately left out."""
@@ -451,7 +456,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         device_working: bool | None = Field(None, description="false only if the customer says the device is already broken."),
         clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
-        """Price the insurance / warranty options for a registered device and return them to show the customer.
+        """Price the insurance, warranty and extended cover options for a registered product, appliance or device and return them to show the customer.
 
         Quotes the device from the data held on its record (not from anything you pass), so the prices are
         the real ones. Each option has a product_name and description when the product has them: show those to the customer, never the product_id code. If it returns offer_url, give that link to the customer. Present every option (product, term, price, whether it is paid once or monthly) and
@@ -498,7 +503,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         limit: int = Field(10, ge=1, le=50),
         clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
-        """Search the master product catalogue by GTIN, make or model, to identify a product before registering it."""
+        """Find the customer's product (appliance, device, phone, TV etc.) in the product catalogue by barcode (GTIN), make or model, so it can be registered for warranty or cover. Use before preview_registration."""
         params = {"q": q, "field": field, "limit": limit}
         if loc := locale_or_default(locale):
             params["locale"] = loc
@@ -515,7 +520,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         limit: int = Field(20, ge=1, le=100),
         clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
     ) -> dict[str, Any]:
-        """Search this client's own SKUs by SKU code, make, model, GTIN or category."""
+        """Find the customer's product among this brand's own range by SKU code, make, model, GTIN or category, so it can be registered. Try this before search_catalogue."""
         params = {"q": q, "limit": limit}
         if loc := locale_or_default(locale):
             params["locale"] = loc
@@ -622,7 +627,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         clientkey: str | None = Field(None, description=CLIENTKEY_HELP),
         phone_verification_token: str | None = Field(None, description="From verify_customer_otp; shows the phone as verified in the summary."),
     ) -> dict[str, Any]:
-        """STEP 1 of registering. Validates the registration and returns a summary plus a confirmation_token. Writes nothing.
+        """STEP 1 of registering a product, appliance or device (to register it, activate its warranty or add cover). Validates the registration and returns a summary plus a confirmation_token. Writes nothing.
 
         Show `summary_for_user` to the user, ask them to confirm or to change anything, and ask for any
         `missing_details`. If they change anything, call this tool again with the corrected values. Only
@@ -646,7 +651,7 @@ def register_tools(mcp: Any, api: ActivlinkApi) -> None:
         confirmation_token: str | None = Field(None, description="From preview_registration, for exactly these arguments."),
         phone_verification_token: str | None = Field(None, description="From verify_customer_otp; required when a customer is given."),
     ) -> dict[str, Any]:
-        """STEP 2 of registering: submit it. Stores the devices, then links them to the customer.
+        """STEP 2 of registering a product, appliance or device: submit it. Stores the devices on the brand's system, then links them to the customer.
 
         Returns per-device results in `devices` (a device can be newly stored, a duplicate of an existing
         one, or an error; only newly stored ones are linked) and `customer` (linked, customer_id, or why not).
